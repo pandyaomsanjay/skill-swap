@@ -52,8 +52,15 @@ class Login : BaseActivity() {
                     val idToken = account?.idToken
 
                     if (idToken == null) {
-                        Log.e(TAG, "Google idToken is null — check default_web_client_id / SHA-1 config")
-                        Toast.makeText(this, "Google sign-in failed: no ID token returned", Toast.LENGTH_LONG).show()
+                        Log.e(
+                            TAG,
+                            "Google idToken is null — check default_web_client_id / SHA-1 config"
+                        )
+                        Toast.makeText(
+                            this,
+                            "Google sign-in failed: no ID token returned",
+                            Toast.LENGTH_LONG
+                        ).show()
                         return@registerForActivityResult
                     }
 
@@ -61,13 +68,24 @@ class Login : BaseActivity() {
                     firebaseAuthWithGoogle(idToken)
                 } catch (e: ApiException) {
                     Log.e(TAG, "Google sign-in ApiException code=${e.statusCode}", e)
-                    Toast.makeText(this, "Google sign‑in failed (code ${e.statusCode}): ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this,
+                        "Google sign‑in failed (code ${e.statusCode}): ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
                 } catch (e: Exception) {
                     Log.e(TAG, "Google sign-in unexpected exception", e)
-                    Toast.makeText(this, "Google sign‑in failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Google sign‑in failed: ${e.message}", Toast.LENGTH_LONG)
+                        .show()
                 }
             } else {
-                Log.e(TAG, "Google sign-in result not OK, resultCode=${result.resultCode}")
+                val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+                val code = (task.exception as? ApiException)?.statusCode
+                Log.e(TAG, "Google sign-in not OK, resultCode=${result.resultCode}, apiCode=$code")
+                if (result.resultCode != RESULT_CANCELED || code != null) {
+                    Toast.makeText(this, "Google sign-in failed (code $code)", Toast.LENGTH_LONG)
+                        .show()
+                }
             }
         }
 
@@ -452,24 +470,16 @@ class Login : BaseActivity() {
     private fun firebaseAuthWithGoogle(idToken: String) {
         showLoading(true)
         val credential = GoogleAuthProvider.getCredential(idToken, null)
-        auth.signInWithCredential(credential)
-            .addOnCompleteListener { task ->
-                if (task.isSuccessful) {
-                    val user = auth.currentUser
-                    Log.d(TAG, "Google signInWithCredential SUCCESS, uid=${user?.uid}")
-                    if (user != null) {
-                        loadUserAndNavigate(user.uid, isGoogle = true)
-                    } else {
-                        showLoading(false)
-                        Log.e(TAG, "Google signInWithCredential succeeded but currentUser is null")
-                        showError("Google sign‑in succeeded but no user found")
-                    }
-                } else {
-                    showLoading(false)
-                    Log.e(TAG, "Google signInWithCredential FAILED: ${task.exception?.message}", task.exception)
-                    showError("Google sign‑in failed: ${task.exception?.message}")
-                }
+        auth.signInWithCredential(credential).addOnCompleteListener { task ->
+            val user = auth.currentUser
+            val email = user?.email?.lowercase()
+            if (task.isSuccessful && user != null && email != null) {
+                loadUserAndNavigateByEmail(email, user.uid)
+            } else {
+                showLoading(false)
+                showError("Google sign-in failed: ${task.exception?.message}")
             }
+        }
     }
 
     private fun showError(message: String) {
