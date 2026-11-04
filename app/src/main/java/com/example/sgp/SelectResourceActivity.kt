@@ -124,7 +124,9 @@ class SelectResourceActivity : BaseActivity() {
                 snapshot.documents.forEach { d ->
                     d.toObject(Skill::class.java)?.let {
                         it.id = d.id
-                        items.add(it)
+                        if (it.isActive && !it.isDeleted) {
+                            items.add(it)
+                        }
                     }
                 }
 

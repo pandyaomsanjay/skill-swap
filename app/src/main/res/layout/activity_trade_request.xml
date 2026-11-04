@@ -234,11 +234,19 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:layout_marginBottom="8dp"
-                android:text="Preferred date &amp; time"
+                android:layout_marginBottom="4dp"
+                android:text="Proposed Sessions"
                 android:textColor="@color/brand_navy"
                 android:textSize="15sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:text="Propose one or more dates &amp; times for this trade exchange."
+                android:textColor="@color/brand_steel"
+                android:textSize="12sp" />
 
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
@@ -252,32 +260,36 @@
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="horizontal"
-                    android:padding="14dp"
-                    android:gravity="center_vertical">
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <LinearLayout
+                        android:id="@+id/llSessionsContainer"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical" />
 
                     <TextView
-                        android:id="@+id/tvScheduleValue"
-                        android:layout_width="0dp"
+                        android:id="@+id/tvEmptySessions"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="No schedule picked"
-                        android:textColor="@color/brand_navy"
-                        android:textSize="14sp"
-                        android:drawablePadding="8dp"
-                        android:gravity="center_vertical" />
+                        android:text="No sessions added yet. Tap below to schedule."
+                        android:textColor="@color/brand_steel"
+                        android:textSize="13sp"
+                        android:paddingTop="4dp"
+                        android:paddingBottom="10dp" />
 
                     <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnPickSchedule"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Pick"
+                        android:id="@+id/btnAddSession"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:text="+ Add Session"
                         android:textAllCaps="false"
-                        android:textColor="@android:color/white"
-                        app:backgroundTint="@color/brand_navy"
-                        app:cornerRadius="20dp"
-                        android:paddingStart="20dp"
-                        android:paddingEnd="20dp" />
+                        android:textColor="@color/brand_navy"
+                        app:strokeColor="@color/brand_navy"
+                        app:strokeWidth="1.5dp"
+                        app:cornerRadius="14dp" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

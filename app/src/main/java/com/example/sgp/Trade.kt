@@ -53,6 +53,11 @@ data class Trade(
     val finalizedSchedule: Long = 0L,
     val counterMessage: String = "",
 
+    // ═══ Multiple sessions (Part 2) ═══
+    val sessions: List<TradeSession> = emptyList(),
+    val counterSessions: List<TradeSession> = emptyList(),
+    val finalizedSessions: List<TradeSession> = emptyList(),
+
     // ═══ NEW: counter offer (from User B) ═══
     // "" = no counter. Otherwise "POINTS" | "MATERIAL".
     val counterExchangeMethod: String = "",
@@ -80,6 +85,7 @@ data class Trade(
     val completedAt: Long = 0L,
     val cancelledAt: Long = 0L,
     val cancellationReason: String = "",
+    val chatClosingDeadline: Long = 0L,
 
     // ── Live session metadata ──
     val liveSessionInfo: Map<String, Any>? = null,
@@ -130,6 +136,74 @@ data class Trade(
             counterSchedule > 0L -> counterSchedule
             else -> proposedSchedule
         }
+
+    /**
+     * Effective list of proposed sessions. If [sessions] is populated, returns [sessions].
+     * Otherwise, synthesizes a single session from [proposedSchedule] (backward compat).
+     */
+    val effectiveProposedSessions: List<TradeSession>
+        get() {
+            if (sessions.isNotEmpty()) return sessions
+            return if (proposedSchedule > 0L) {
+                listOf(
+                    TradeSession(
+                        id = "legacy_proposed",
+                        startMillis = proposedSchedule,
+                        durationMinutes = 60,
+                        endMillis = proposedSchedule + 3600000L,
+                        status = TradeSessionStatus.PROPOSED.value
+                    )
+                )
+            } else emptyList()
+        }
+
+    /**
+     * Effective list of counter sessions. If [counterSessions] is populated, returns [counterSessions].
+     * Otherwise, synthesizes a single session from [counterSchedule] if set.
+     */
+    val effectiveCounterSessions: List<TradeSession>
+        get() {
+            if (counterSessions.isNotEmpty()) return counterSessions
+            return if (counterSchedule > 0L) {
+                listOf(
+                    TradeSession(
+                        id = "legacy_counter",
+                        startMillis = counterSchedule,
+                        durationMinutes = 60,
+                        endMillis = counterSchedule + 3600000L,
+                        status = TradeSessionStatus.COUNTERED.value
+                    )
+                )
+            } else emptyList()
+        }
+
+    /**
+     * The authoritative active sessions for this trade.
+     * Priority: finalizedSessions > (if finalized)
+     *           counterSessions (if in counter state) >
+     *           sessions (proposed)
+     */
+    val effectiveSessions: List<TradeSession>
+        get() = when {
+            finalizedSessions.isNotEmpty() -> finalizedSessions
+            finalizedSchedule > 0L -> listOf(
+                TradeSession(
+                    id = "legacy_finalized",
+                    startMillis = finalizedSchedule,
+                    durationMinutes = 60,
+                    endMillis = finalizedSchedule + 3600000L,
+                    status = TradeSessionStatus.CONFIRMED.value
+                )
+            )
+            hasCounterSchedule -> effectiveCounterSessions
+            else -> effectiveProposedSessions
+        }
+
+    val hasCounterSchedule: Boolean
+        get() = counterSchedule > 0L || counterSessions.isNotEmpty()
+
+    val sessionCount: Int
+        get() = effectiveSessions.size
 
     /**
      * True if meeting details (link / address) should be visible right now.

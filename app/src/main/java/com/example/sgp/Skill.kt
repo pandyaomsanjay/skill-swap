@@ -117,7 +117,10 @@ data class Skill(
      * atomically inside PlaylistManager.purchasePlaylist's transaction —
      * never computed client-side from a purchase subcollection query.
      */
-    val accessCount: Int = 0
+    val accessCount: Int = 0,
+    val isActive: Boolean = true,
+    val isDeleted: Boolean = false,
+    val deactivatedAt: Long? = null
 
 ) : Parcelable {
 

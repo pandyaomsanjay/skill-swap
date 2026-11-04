@@ -585,6 +585,15 @@ class CreateTradeActivity : BaseActivity() {
                     offeredResourceTitle = yourSkillObj.title,
 
                     proposedSchedule = selectedScheduleMillis,
+                    sessions = listOf(
+                        TradeSession(
+                            id = "sess_1_${System.currentTimeMillis()}",
+                            startMillis = selectedScheduleMillis,
+                            durationMinutes = 60,
+                            endMillis = selectedScheduleMillis + 3600000L,
+                            status = TradeSessionStatus.PROPOSED.value
+                        )
+                    ),
                     message = message,
                     status = TradeStatus.PENDING.value
                 )

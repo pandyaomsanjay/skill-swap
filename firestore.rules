@@ -1,0 +1,85 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Common auth helpers
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isUserEmail(email) {
+      return isAuthenticated() && (
+        request.auth.token.email.lower() == email.lower()
+      );
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // TRADES AND DEDICATED TRADE CHAT SECURITY RULES
+    // ═══════════════════════════════════════════════════════════════
+
+    match /trades/{tradeId} {
+      // Participant check for trade document
+      allow read: if isAuthenticated() && (
+        isUserEmail(resource.data.requesterId) || isUserEmail(resource.data.receiverId)
+      );
+
+      // ── Dedicated Trade Chat Messages Subcollection ──
+      match /messages/{messageId} {
+
+        function getTradeData() {
+          return get(/databases/$(database)/documents/trades/$(tradeId)).data;
+        }
+
+        function isTradeParticipant() {
+          let trade = getTradeData();
+          return isUserEmail(trade.requesterId) || isUserEmail(trade.receiverId);
+        }
+
+        function isTradeActive(trade) {
+          return trade.status == 'accepted' || trade.status == 'schedule_finalized';
+        }
+
+        function isChatUnexpired(trade) {
+          // Rule 8 & 9: Server-side authoritative deadline calculation
+          return !('chatClosingDeadline' in trade) || (request.time.toMillis() <= trade.chatClosingDeadline);
+        }
+
+        // Rule 1 & 4: Only authorized trade participants can access;
+        // previously shared messages remain readable after expiry.
+        allow read: if isTradeParticipant();
+
+        // Rule 2 & 3: Messages can only be sent while trade is active and chat window is unexpired.
+        allow create: if isTradeParticipant()
+          && isUserEmail(request.resource.data.senderId)
+          && isTradeActive(getTradeData())
+          && isChatUnexpired(getTradeData());
+
+        // Rule 6: Editing and deleting existing messages are strictly forbidden.
+        allow update, delete: if false;
+      }
+    }
+
+    // Skills collection
+    match /skills/{skillId} {
+      allow read: if true;
+      allow create: if isAuthenticated();
+      allow update, delete: if isAuthenticated() && (
+        isUserEmail(resource.data.userId)
+      );
+    }
+
+    // Users collection
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated();
+    }
+
+    // General user-to-user chats
+    match /chats/{chatId} {
+      allow read, write: if isAuthenticated();
+      match /messages/{msgId} {
+        allow read, write: if isAuthenticated();
+      }
+    }
+  }
+}

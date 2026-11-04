@@ -22,6 +22,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.PopupMenu
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -347,7 +348,12 @@ class Profile : BaseActivity() {
             .addOnSuccessListener { snapshot ->
                 skillsContainer.removeAllViews()
                 snapshot.documents.forEach { doc ->
-                    doc.toObject(Skill::class.java)?.let { addSkillView(it) }
+                    doc.toObject(Skill::class.java)?.let { skill ->
+                        skill.id = doc.id
+                        if (skill.isActive && !skill.isDeleted) {
+                            addSkillView(skill)
+                        }
+                    }
                 }
             }
             .addOnFailureListener { e ->
@@ -361,6 +367,7 @@ class Profile : BaseActivity() {
         val tvTitle = view.findViewById<TextView>(R.id.tvSkillTitle)
         val tvCredits = view.findViewById<TextView>(R.id.tvSkillCredits)
         val ivPlay = view.findViewById<ImageView>(R.id.ivPlayIcon)
+        val btnOverflow = view.findViewById<ImageView>(R.id.btnSkillOverflow)
 
         tvTitle.text = skill.title
         tvCredits.text = "${skill.credits} credits"
@@ -400,6 +407,9 @@ class Profile : BaseActivity() {
         val clickListener = View.OnClickListener { openSkill(skill) }
         view.setOnClickListener(clickListener)
         ivPlay.setOnClickListener(clickListener)
+        btnOverflow?.setOnClickListener {
+            showSkillActionMenu(skill, it)
+        }
 
         skillsContainer.addView(view)
     }
@@ -415,6 +425,97 @@ class Profile : BaseActivity() {
         view.findViewById<ImageView>(R.id.ivPlayIcon)?.imageTintList = ColorStateList.valueOf(
             if (isDark) darkChevronTint else lightChevronTint
         )
+        view.findViewById<ImageView>(R.id.btnSkillOverflow)?.imageTintList = ColorStateList.valueOf(
+            if (isDark) darkChevronTint else lightChevronTint
+        )
+    }
+
+    private fun showSkillActionMenu(skill: Skill, anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, 1, 0, "✏️ Edit Resource")
+        popup.menu.add(0, 2, 1, "🗑️ Delete Resource")
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> {
+                    startActivity(EditSkillActivity.createIntent(this, skill.id))
+                    true
+                }
+                2 -> {
+                    confirmDeleteSkill(skill)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun confirmDeleteSkill(skill: Skill) {
+        val root = dialogCard()
+        root.addView(TextView(this).apply {
+            text = "🗑️"
+            textSize = 28f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        })
+        root.addView(TextView(this).apply {
+            text = "Delete Resource?"
+            setTextColor(currentTextPrimary())
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+        root.addView(TextView(this).apply {
+            text = "Are you sure you want to remove \"${skill.title}\"? If this resource is referenced in existing or active trades, it will be safely archived to preserve trade history."
+            setTextColor(currentTextSecondary())
+            textSize = 13f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(18)
+            }
+        })
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        val buttonRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnCancel = pillButton(getString(R.string.cancel), currentSecondaryBtnBg(), currentTextSecondary()).apply {
+            setOnClickListener { dialog.dismiss() }
+        }
+        val btnConfirm = pillButton("Delete", destructive, cream).apply {
+            setOnClickListener {
+                dialog.dismiss()
+                lifecycleScope.launch {
+                    val result = SkillManager.deleteSkill(skill.id, currentUserEmail)
+                    if (result.isSuccess) {
+                        val deleteResult = result.getOrNull()
+                        Toast.makeText(this@Profile, deleteResult?.message ?: "Resource removed", Toast.LENGTH_SHORT).show()
+                        loadUserSkills()
+                    } else {
+                        Toast.makeText(
+                            this@Profile,
+                            "Failed to delete: ${result.exceptionOrNull()?.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+        buttonRow.addView(
+            btnCancel,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        buttonRow.addView(btnConfirm, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(buttonRow)
+
+        dialog.show()
     }
 
     private fun openSkill(skill: Skill) {

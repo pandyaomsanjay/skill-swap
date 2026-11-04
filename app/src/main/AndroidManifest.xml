@@ -232,7 +232,17 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
         <activity
+            android:name=".EditSkillActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="uiMode" />
+        <activity
             android:name=".AddResourceActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="uiMode" />
+        <activity
+            android:name=".TradeChatActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="uiMode" />

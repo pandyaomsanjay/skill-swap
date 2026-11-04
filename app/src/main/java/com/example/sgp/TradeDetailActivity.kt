@@ -17,6 +17,7 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -84,6 +85,7 @@ class TradeDetailActivity : BaseActivity() {
     // STATE
     // ─────────────────────────────────────────────────────────────
     private lateinit var listener: ListenerRegistration
+    private var tradeId: String = ""
     private var currentTrade: Trade? = null
     private var myEmail: String = ""
     private var isRequester: Boolean = false
@@ -133,6 +135,7 @@ class TradeDetailActivity : BaseActivity() {
     private lateinit var btnCancel: MaterialButton
     private lateinit var btnComplete: MaterialButton
     private lateinit var btnAcceptCounter: MaterialButton
+    private lateinit var btnOpenTradeChat: MaterialButton
 
     // Participants
     private lateinit var ivRequesterAvatar: ImageView
@@ -199,7 +202,7 @@ class TradeDetailActivity : BaseActivity() {
             return
         }
 
-        val tradeId = intent.getStringExtra(EXTRA_TRADE_ID).orEmpty()
+        tradeId = intent.getStringExtra(EXTRA_TRADE_ID).orEmpty()
         if (tradeId.isBlank()) {
             Toast.makeText(this, "Invalid trade", Toast.LENGTH_SHORT).show()
             finish()
@@ -291,6 +294,7 @@ class TradeDetailActivity : BaseActivity() {
         btnCancel = findViewById(R.id.btnCancelTrade)
         btnComplete = findViewById(R.id.btnCompleteTrade)
         btnAcceptCounter = findViewById(R.id.btnAcceptCounterSchedule)
+        btnOpenTradeChat = findViewById(R.id.btnOpenTradeChat)
 
         ivRequesterAvatar = findViewById(R.id.ivRequesterAvatar)
         tvRequesterName = findViewById(R.id.tvRequesterName)
@@ -316,6 +320,9 @@ class TradeDetailActivity : BaseActivity() {
         btnCancel.setOnClickListener { confirmCancel() }
         btnComplete.setOnClickListener { confirmComplete() }
         btnAcceptCounter.setOnClickListener { confirmAcceptCounter() }
+        btnOpenTradeChat.setOnClickListener {
+            TradeChatActivity.start(this, tradeId)
+        }
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -461,19 +468,74 @@ class TradeDetailActivity : BaseActivity() {
             trade.message.ifBlank { "—" }
 
         // Schedules
-        findViewById<TextView>(R.id.tvProposedSchedule).text = format(trade.proposedSchedule)
-        findViewById<TextView>(R.id.tvCounterSchedule).apply {
-            text = format(trade.counterSchedule)
-            visibility = if (trade.counterSchedule > 0L) View.VISIBLE else View.GONE
+        val llProposed = findViewById<LinearLayout>(R.id.llProposedSessions)
+        val llCounter = findViewById<LinearLayout>(R.id.llCounterSessions)
+        val llFinal = findViewById<LinearLayout>(R.id.llFinalSessions)
+        llProposed?.removeAllViews()
+        llCounter?.removeAllViews()
+        llFinal?.removeAllViews()
+
+        val proposedList = trade.effectiveProposedSessions
+        if (proposedList.size > 1 && llProposed != null) {
+            findViewById<TextView>(R.id.tvProposedSchedule).visibility = View.GONE
+            llProposed.visibility = View.VISIBLE
+            proposedList.forEachIndexed { idx, s ->
+                renderSessionCard(llProposed, s, idx, "PROPOSED", Color.parseColor("#456882"))
+            }
+        } else {
+            findViewById<TextView>(R.id.tvProposedSchedule).apply {
+                visibility = View.VISIBLE
+                text = if (proposedList.isNotEmpty()) {
+                    val s = proposedList[0]
+                    "${s.formattedFullDate} • ${s.formattedTimeRange} (${s.durationMinutes} min)"
+                } else format(trade.proposedSchedule)
+            }
+            llProposed?.visibility = View.GONE
         }
-        findViewById<View>(R.id.cardCounter).visibility =
-            if (trade.counterSchedule > 0L) View.VISIBLE else View.GONE
-        findViewById<TextView>(R.id.tvFinalSchedule).apply {
-            text = format(trade.finalizedSchedule)
-            visibility = if (trade.finalizedSchedule > 0L) View.VISIBLE else View.GONE
+
+        val hasCounter = trade.hasCounterSchedule
+        findViewById<View>(R.id.cardCounter).visibility = if (hasCounter) View.VISIBLE else View.GONE
+        if (hasCounter) {
+            val counterList = trade.effectiveCounterSessions
+            if (counterList.size > 1 && llCounter != null) {
+                findViewById<TextView>(R.id.tvCounterSchedule).visibility = View.GONE
+                llCounter.visibility = View.VISIBLE
+                counterList.forEachIndexed { idx, s ->
+                    renderSessionCard(llCounter, s, idx, "COUNTERED", Color.parseColor("#8B5CF6"))
+                }
+            } else {
+                findViewById<TextView>(R.id.tvCounterSchedule).apply {
+                    visibility = View.VISIBLE
+                    text = if (counterList.isNotEmpty()) {
+                        val s = counterList[0]
+                        "${s.formattedFullDate} • ${s.formattedTimeRange} (${s.durationMinutes} min)"
+                    } else format(trade.counterSchedule)
+                }
+                llCounter?.visibility = View.GONE
+            }
         }
-        findViewById<View>(R.id.cardFinal).visibility =
-            if (trade.finalizedSchedule > 0L) View.VISIBLE else View.GONE
+
+        val isFinal = trade.finalizedSchedule > 0L || trade.finalizedSessions.isNotEmpty()
+        findViewById<View>(R.id.cardFinal).visibility = if (isFinal) View.VISIBLE else View.GONE
+        if (isFinal) {
+            val finalList = if (trade.finalizedSessions.isNotEmpty()) trade.finalizedSessions else trade.effectiveSessions
+            if (finalList.size > 1 && llFinal != null) {
+                findViewById<TextView>(R.id.tvFinalSchedule).visibility = View.GONE
+                llFinal.visibility = View.VISIBLE
+                finalList.forEachIndexed { idx, s ->
+                    renderSessionCard(llFinal, s, idx, "CONFIRMED", Color.parseColor("#34C77B"))
+                }
+            } else {
+                findViewById<TextView>(R.id.tvFinalSchedule).apply {
+                    visibility = View.VISIBLE
+                    text = if (finalList.isNotEmpty()) {
+                        val s = finalList[0]
+                        "${s.formattedFullDate} • ${s.formattedTimeRange} (${s.durationMinutes} min)"
+                    } else format(trade.finalizedSchedule)
+                }
+                llFinal?.visibility = View.GONE
+            }
+        }
 
         // Original offer card
         tvOriginalOfferLabel.text =
@@ -508,6 +570,72 @@ class TradeDetailActivity : BaseActivity() {
         applyActionVisibility(trade)
     }
 
+    private fun renderSessionCard(
+        parent: LinearLayout,
+        session: TradeSession,
+        index: Int,
+        badgeText: String,
+        badgeColor: Int
+    ) {
+        val dp8 = dp(8)
+        val dp10 = dp(10)
+        val dp12 = dp(12)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp8 }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(if (isDarkModeEnabled) Color.parseColor("#1E2C38") else Color.parseColor("#F4F8FA"))
+                setStroke(dp(1), if (isDarkModeEnabled) darkCardStroke else lightCardStroke)
+            }
+            setPadding(dp12, dp10, dp12, dp10)
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+
+        val tvTitle = TextView(this).apply {
+            text = "Session ${index + 1} • ${session.formattedFullDate}"
+            setTextColor(currentTextPrimary())
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topRow.addView(tvTitle)
+
+        if (badgeText.isNotBlank()) {
+            val tvBadge = TextView(this).apply {
+                text = badgeText
+                textSize = 10f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(badgeColor)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(6).toFloat()
+                    setColor(Color.argb(30, Color.red(badgeColor), Color.green(badgeColor), Color.blue(badgeColor)))
+                }
+            }
+            topRow.addView(tvBadge)
+        }
+
+        val tvTime = TextView(this).apply {
+            text = "${session.formattedTimeRange} (${session.durationMinutes} min)"
+            setTextColor(currentTextSecondary())
+            textSize = 12f
+            setPadding(0, dp(4), 0, 0)
+        }
+
+        card.addView(topRow)
+        card.addView(tvTime)
+        parent.addView(card)
+    }
+
     /**
      * FIX: on POINTS trades, only the requester (the payer) can complete.
      * The receiver's button is hidden because the underlying transaction
@@ -526,6 +654,7 @@ class TradeDetailActivity : BaseActivity() {
             }
             s == TradeStatus.COUNTER_PROPOSED && isRequester -> {
                 btnAcceptCounter.visibility = View.VISIBLE
+                btnCounter.visibility = View.VISIBLE
                 btnCancel.visibility = View.VISIBLE
             }
             s == TradeStatus.COUNTER_PROPOSED && !isRequester -> {
@@ -541,12 +670,20 @@ class TradeDetailActivity : BaseActivity() {
                 }
                 btnCancel.visibility = View.VISIBLE
             }
-            else -> { /* terminal — all buttons hidden */ }
+            else -> { /* terminal — standard action buttons hidden */ }
         }
+
+        // ═══ Trade Chat Access (Entry Point 2) ═══
+        val isChatAvailable = s in listOf(
+            TradeStatus.ACCEPTED,
+            TradeStatus.SCHEDULE_FINALIZED,
+            TradeStatus.COMPLETED
+        )
+        btnOpenTradeChat.visibility = if (isChatAvailable) View.VISIBLE else View.GONE
     }
 
     private fun resetActions() {
-        listOf(btnAccept, btnCounter, btnReject, btnCancel, btnComplete, btnAcceptCounter)
+        listOf(btnAccept, btnCounter, btnReject, btnCancel, btnComplete, btnAcceptCounter, btnOpenTradeChat)
             .forEach { it.visibility = View.GONE }
     }
 
@@ -920,16 +1057,30 @@ class TradeDetailActivity : BaseActivity() {
 
     private fun openCounterTradeDialog() {
         val trade = currentTrade ?: return
-        if (trade.statusEnum != TradeStatus.PENDING) {
+        val isReceiver = trade.receiverId.equals(myEmail, ignoreCase = true)
+        val isRequester = trade.requesterId.equals(myEmail, ignoreCase = true)
+        val canCounter = (trade.statusEnum == TradeStatus.PENDING && isReceiver) ||
+                (trade.statusEnum == TradeStatus.COUNTER_PROPOSED && isRequester)
+
+        if (!canCounter) {
             Toast.makeText(this, TradeValidator.ERR_INVALID_STATE, Toast.LENGTH_SHORT).show()
             return
         }
-        if (trade.hasCounterOffer) {
+        if (trade.statusEnum == TradeStatus.PENDING && trade.hasCounterOffer) {
             Toast.makeText(this, TradeValidator.ERR_COUNTER_ALREADY, Toast.LENGTH_SHORT).show()
             return
         }
 
+        val scroll = ScrollView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            isFillViewport = true
+        }
         val root = dialogCard()
+        scroll.addView(root)
+
         root.addView(dialogTitle("Counter Offer"))
 
         // Original offer summary
@@ -940,9 +1091,8 @@ class TradeDetailActivity : BaseActivity() {
             setPadding(0, dp(6), 0, dp(10))
         })
 
-        // Local dialog state (captured by the material launcher callback)
-        var selectedMethod = ExchangeMethod.MATERIAL
-        var pickedSchedule = 0L
+        // Local dialog state
+        var selectedMethod: ExchangeMethod? = null
         var counterReqId = ""
         var counterReqType = ""
         var counterReqTitle = ""
@@ -950,7 +1100,10 @@ class TradeDetailActivity : BaseActivity() {
         val counterOffType = trade.requestedResourceType
         val counterOffTitle = trade.requestedResourceTitle
 
-        // ── Toggle ──
+        val originalSessions = trade.effectiveProposedSessions.map { it.copy() }
+        val counterSessionList = originalSessions.map { it.copy() }.toMutableList()
+
+        // ── Toggle (Terms OK vs Points vs Material) ──
         val toggle = MaterialButtonToggleGroup(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -958,6 +1111,11 @@ class TradeDetailActivity : BaseActivity() {
             ).apply { bottomMargin = dp(12) }
             isSingleSelection = true
             isSelectionRequired = true
+        }
+        val btnKeepTerms = MaterialButton(this, null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = "Terms OK"; isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnPoints = MaterialButton(this, null,
             com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
@@ -969,6 +1127,7 @@ class TradeDetailActivity : BaseActivity() {
             text = "Material"; isAllCaps = false
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        toggle.addView(btnKeepTerms)
         toggle.addView(btnPoints)
         toggle.addView(btnMaterial)
         root.addView(toggle)
@@ -997,7 +1156,7 @@ class TradeDetailActivity : BaseActivity() {
         // ── Material picker ──
         val materialContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.VISIBLE
+            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1030,27 +1189,302 @@ class TradeDetailActivity : BaseActivity() {
         materialContainer.addView(btnPickMaterial)
         root.addView(materialContainer)
 
-        // ── Schedule (optional override) ──
-        val tvSchedule = TextView(this).apply {
-            text = "Keep original: ${format(trade.proposedSchedule)}"
+        // ── Schedule Negotiation Section ──
+        root.addView(TextView(this).apply {
+            text = "Schedule Negotiation"
             setTextColor(currentTextPrimary())
-            textSize = 12.5f
-            setPadding(0, dp(8), 0, dp(4))
-        }
-        val btnChangeSchedule = TextView(this).apply {
-            text = "Change schedule"
-            setTextColor(currentTextPrimary())
-            textSize = 12.5f
+            textSize = 13.5f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(4), 0, dp(2))
+        })
+        root.addView(TextView(this).apply {
+            text = "Propose alternative dates, start times, or add/remove sessions."
+            setTextColor(currentTextSecondary())
+            textSize = 11.5f
+            setPadding(0, 0, 0, dp(6))
+        })
+
+        val llSessionsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
-        root.addView(tvSchedule)
-        root.addView(btnChangeSchedule)
+        root.addView(llSessionsContainer)
+
+        lateinit var renderCounterDialogSessions: () -> Unit
+
+        fun showCounterSessionPicker(existing: TradeSession? = null, onUpdated: () -> Unit) {
+            val cal = Calendar.getInstance()
+            if (existing != null && existing.startMillis > 0L) {
+                cal.timeInMillis = existing.startMillis
+            }
+
+            DatePickerDialog(
+                this,
+                { _, y, m, d ->
+                    val picked = Calendar.getInstance().apply {
+                        set(Calendar.YEAR, y)
+                        set(Calendar.MONTH, m)
+                        set(Calendar.DAY_OF_MONTH, d)
+                    }
+
+                    val defaultHour = if (existing != null && existing.startMillis > 0L) {
+                        Calendar.getInstance().apply { timeInMillis = existing.startMillis }.get(Calendar.HOUR_OF_DAY)
+                    } else picked.get(Calendar.HOUR_OF_DAY)
+
+                    val defaultMin = if (existing != null && existing.startMillis > 0L) {
+                        Calendar.getInstance().apply { timeInMillis = existing.startMillis }.get(Calendar.MINUTE)
+                    } else picked.get(Calendar.MINUTE)
+
+                    TimePickerDialog(
+                        this,
+                        { _, h, min ->
+                            picked.set(Calendar.HOUR_OF_DAY, h)
+                            picked.set(Calendar.MINUTE, min)
+                            picked.set(Calendar.SECOND, 0)
+                            picked.set(Calendar.MILLISECOND, 0)
+
+                            if (picked.timeInMillis <= System.currentTimeMillis()) {
+                                Toast.makeText(this, TradeValidator.ERR_PAST_TIME, Toast.LENGTH_SHORT).show()
+                                return@TimePickerDialog
+                            }
+
+                            val options = arrayOf("30 minutes", "45 minutes", "60 minutes", "90 minutes", "120 minutes")
+                            val durations = intArrayOf(30, 45, 60, 90, 120)
+                            var selDurIdx = 2
+                            if (existing != null) {
+                                val idx = durations.indexOf(existing.durationMinutes)
+                                if (idx >= 0) selDurIdx = idx
+                            }
+
+                            AlertDialog.Builder(this)
+                                .setTitle("Session Duration")
+                                .setSingleChoiceItems(options, selDurIdx) { durDialog, which ->
+                                    val durMin = durations[which]
+                                    val endMillis = picked.timeInMillis + (durMin * 60 * 1000L)
+                                    val newSess = TradeSession(
+                                        id = existing?.id ?: "sess_c_${System.currentTimeMillis()}",
+                                        startMillis = picked.timeInMillis,
+                                        durationMinutes = durMin,
+                                        endMillis = endMillis,
+                                        status = TradeSessionStatus.COUNTERED.value,
+                                        isModifiedInCounter = true
+                                    )
+
+                                    if (existing != null) {
+                                        val idx = counterSessionList.indexOfFirst { it.id == existing.id }
+                                        if (idx >= 0) counterSessionList[idx] = newSess else counterSessionList.add(newSess)
+                                    } else {
+                                        counterSessionList.add(newSess)
+                                    }
+
+                                    counterSessionList.sortBy { it.startMillis }
+                                    val overlapError = TradeValidator.validateSessions(counterSessionList)
+                                    if (overlapError != null) {
+                                        if (existing != null) {
+                                            val idx = counterSessionList.indexOfFirst { it.id == newSess.id }
+                                            if (idx >= 0) counterSessionList[idx] = existing
+                                        } else {
+                                            counterSessionList.remove(newSess)
+                                        }
+                                        Toast.makeText(this, overlapError, Toast.LENGTH_LONG).show()
+                                    } else {
+                                        onUpdated()
+                                    }
+                                    durDialog.dismiss()
+                                }
+                                .setNegativeButton("Cancel", null)
+                                .show()
+                        },
+                        defaultHour,
+                        defaultMin,
+                        false
+                    ).show()
+                },
+                cal.get(Calendar.YEAR),
+                cal.get(Calendar.MONTH),
+                cal.get(Calendar.DAY_OF_MONTH)
+            ).apply {
+                datePicker.minDate = System.currentTimeMillis() - 1000
+            }.show()
+        }
+
+        renderCounterDialogSessions = {
+            llSessionsContainer.removeAllViews()
+
+            counterSessionList.forEachIndexed { index, session ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(6) }
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setColor(if (isDarkModeEnabled) Color.parseColor("#1E2C38") else Color.parseColor("#F4F8FA"))
+                        setStroke(dp(1), if (isDarkModeEnabled) darkCardStroke else lightCardStroke)
+                    }
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                }
+
+                val rowHeader = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+
+                val titleText = "Session ${index + 1} • ${session.formattedFullDate}"
+                val tvTitle = TextView(this).apply {
+                    text = titleText
+                    setTextColor(currentTextPrimary())
+                    textSize = 12.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                rowHeader.addView(tvTitle)
+
+                // Badge: Original vs Modified vs Added
+                val isAdded = originalSessions.none { it.id == session.id }
+                val isModified = session.isModifiedInCounter || originalSessions.any {
+                    it.id == session.id && (it.startMillis != session.startMillis || it.durationMinutes != session.durationMinutes)
+                }
+                val (badgeLabel, badgeColor) = when {
+                    isAdded -> "Added" to Color.parseColor("#2E7D32")
+                    isModified -> "Modified" to Color.parseColor("#7C3AED")
+                    else -> "Original" to Color.parseColor("#64748B")
+                }
+                val tvBadge = TextView(this).apply {
+                    text = badgeLabel
+                    textSize = 10f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(badgeColor)
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(4).toFloat()
+                        setColor(Color.argb(25, Color.red(badgeColor), Color.green(badgeColor), Color.blue(badgeColor)))
+                    }
+                }
+                rowHeader.addView(tvBadge)
+                card.addView(rowHeader)
+
+                val tvTime = TextView(this).apply {
+                    text = "${session.formattedTimeRange} (${session.durationMinutes} min)"
+                    setTextColor(currentTextSecondary())
+                    textSize = 11.5f
+                    setPadding(0, dp(3), 0, dp(4))
+                }
+                card.addView(tvTime)
+
+                // Actions row: Edit, Reset (if modified), Remove
+                val actionRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+
+                // Edit button
+                val btnEdit = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                    text = "Edit"
+                    textSize = 11.5f
+                    isAllCaps = false
+                    setTextColor(Color.parseColor("#456882"))
+                    setPadding(dp(6), 0, dp(6), 0)
+                    setOnClickListener {
+                        showCounterSessionPicker(session) {
+                            renderCounterDialogSessions()
+                        }
+                    }
+                }
+                actionRow.addView(btnEdit)
+
+                // Reset button (if modified from original)
+                if (isModified && !isAdded) {
+                    val btnReset = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                        text = "Reset"
+                        textSize = 11.5f
+                        isAllCaps = false
+                        setTextColor(Color.parseColor("#7C3AED"))
+                        setPadding(dp(6), 0, dp(6), 0)
+                        setOnClickListener {
+                            val orig = originalSessions.firstOrNull { it.id == session.id }
+                            if (orig != null) {
+                                val idx = counterSessionList.indexOf(session)
+                                if (idx >= 0) {
+                                    counterSessionList[idx] = orig.copy(isModifiedInCounter = false)
+                                    counterSessionList.sortBy { it.startMillis }
+                                    renderCounterDialogSessions?.invoke()
+                                }
+                            }
+                        }
+                    }
+                    actionRow.addView(btnReset)
+                }
+
+                // Remove button
+                val btnRemove = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                    text = "✕ Remove"
+                    textSize = 11.5f
+                    isAllCaps = false
+                    setTextColor(Color.parseColor("#DC2626"))
+                    setPadding(dp(6), 0, dp(6), 0)
+                    setOnClickListener {
+                        if (counterSessionList.size <= 1) {
+                            Toast.makeText(this@TradeDetailActivity, "A trade must have at least one session", Toast.LENGTH_SHORT).show()
+                        } else {
+                            counterSessionList.remove(session)
+                            renderCounterDialogSessions?.invoke()
+                        }
+                    }
+                }
+                actionRow.addView(btnRemove)
+
+                card.addView(actionRow)
+                llSessionsContainer.addView(card)
+            }
+        }
+
+        renderCounterDialogSessions.invoke()
+
+        // Session buttons: Add Session + Reset All
+        val sessBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6); bottomMargin = dp(8) }
+        }
+
+        val btnAddSession = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = "+ Add Session"
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.parseColor("#1B3C53"))
+            setTypeface(typeface, Typeface.BOLD)
+            setOnClickListener {
+                showCounterSessionPicker(null) {
+                    renderCounterDialogSessions()
+                }
+            }
+        }
+        val btnResetAllSessions = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = "Reset All"
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.parseColor("#456882"))
+            setOnClickListener {
+                counterSessionList.clear()
+                counterSessionList.addAll(originalSessions.map { it.copy() })
+                renderCounterDialogSessions()
+            }
+        }
+        sessBtnRow.addView(btnAddSession)
+        sessBtnRow.addView(btnResetAllSessions)
+        root.addView(sessBtnRow)
 
         // ── Message ──
         val etMessage = dialogInputField(
             "Optional counter message",
-            "I'd like to propose a different exchange."
+            "I'd like to propose a different schedule or exchange."
         )
         etMessage.minLines = 2
         etMessage.maxLines = 4
@@ -1058,11 +1492,9 @@ class TradeDetailActivity : BaseActivity() {
 
         root.addView(dialogDivider())
 
-        val dialog = AlertDialog.Builder(this).setView(root).create()
+        val dialog = AlertDialog.Builder(this).setView(scroll).create()
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
 
-        // Clear the callback holder when the dialog closes so a stale
-        // activity result can't hijack a later dialog.
         dialog.setOnDismissListener {
             pendingCounterMaterialCallback = null
         }
@@ -1070,19 +1502,27 @@ class TradeDetailActivity : BaseActivity() {
         // ── Toggle behaviour ──
         toggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            if (checkedId == btnPoints.id) {
-                selectedMethod = ExchangeMethod.POINTS
-                pointsContainer.visibility = View.VISIBLE
-                materialContainer.visibility = View.GONE
-            } else {
-                selectedMethod = ExchangeMethod.MATERIAL
-                pointsContainer.visibility = View.GONE
-                materialContainer.visibility = View.VISIBLE
+            when (checkedId) {
+                btnKeepTerms.id -> {
+                    selectedMethod = null
+                    pointsContainer.visibility = View.GONE
+                    materialContainer.visibility = View.GONE
+                }
+                btnPoints.id -> {
+                    selectedMethod = ExchangeMethod.POINTS
+                    pointsContainer.visibility = View.VISIBLE
+                    materialContainer.visibility = View.GONE
+                }
+                btnMaterial.id -> {
+                    selectedMethod = ExchangeMethod.MATERIAL
+                    pointsContainer.visibility = View.GONE
+                    materialContainer.visibility = View.VISIBLE
+                }
             }
         }
-        toggle.check(btnMaterial.id)
+        toggle.check(btnKeepTerms.id)
 
-        // ── Material picker: uses the class-level launcher via a callback ──
+        // ── Material picker callback ──
         btnPickMaterial.setOnClickListener {
             pendingCounterMaterialCallback = { id, type, title ->
                 counterReqId = id
@@ -1093,40 +1533,6 @@ class TradeDetailActivity : BaseActivity() {
             counterMaterialPickerLauncher.launch(
                 Intent(this, SelectResourceActivity::class.java)
             )
-        }
-
-        // ── Schedule picker ──
-        btnChangeSchedule.setOnClickListener {
-            val cal = Calendar.getInstance()
-            DatePickerDialog(this,
-                { _, y, m, d ->
-                    val picked = Calendar.getInstance().apply {
-                        set(Calendar.YEAR, y); set(Calendar.MONTH, m); set(Calendar.DAY_OF_MONTH, d)
-                    }
-                    TimePickerDialog(this,
-                        { _, h, min ->
-                            picked.set(Calendar.HOUR_OF_DAY, h)
-                            picked.set(Calendar.MINUTE, min)
-                            picked.set(Calendar.SECOND, 0)
-                            picked.set(Calendar.MILLISECOND, 0)
-                            if (picked.timeInMillis > System.currentTimeMillis()) {
-                                pickedSchedule = picked.timeInMillis
-                                tvSchedule.text = "New: ${format(pickedSchedule)}"
-                            } else {
-                                Toast.makeText(
-                                    this,
-                                    TradeValidator.ERR_PAST_TIME,
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        },
-                        picked.get(Calendar.HOUR_OF_DAY),
-                        picked.get(Calendar.MINUTE),
-                        false
-                    ).show()
-                },
-                cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)
-            ).show()
         }
 
         // ── Action row ──
@@ -1140,28 +1546,63 @@ class TradeDetailActivity : BaseActivity() {
         buttonRow.addView(
             pillButton("Send Counter", counterPurple, Color.WHITE).apply {
                 setOnClickListener {
-                    val err = TradeValidator.validateCounterOffer(
-                        selectedMethod.value,
-                        etPoints.text?.toString()?.toIntOrNull() ?: 0,
-                        counterReqId,
-                        counterOffId
-                    )
-                    if (err != null) {
-                        Toast.makeText(this@TradeDetailActivity, err, Toast.LENGTH_LONG).show()
+                    val hasScheduleChanges = counterSessionList.size != originalSessions.size ||
+                            counterSessionList.any { s ->
+                                val orig = originalSessions.firstOrNull { it.id == s.id }
+                                orig == null || orig.startMillis != s.startMillis || orig.durationMinutes != s.durationMinutes
+                            }
+
+                    if (selectedMethod == null && !hasScheduleChanges) {
+                        Toast.makeText(
+                            this@TradeDetailActivity,
+                            "Please modify the schedule or choose exchange terms to counter.",
+                            Toast.LENGTH_SHORT
+                        ).show()
                         return@setOnClickListener
                     }
+
+                    if (selectedMethod == ExchangeMethod.POINTS) {
+                        val pts = etPoints.text?.toString()?.toIntOrNull() ?: 0
+                        if (pts <= 0) {
+                            Toast.makeText(
+                                this@TradeDetailActivity,
+                                TradeValidator.ERR_COUNTER_POINTS_POSITIVE,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            return@setOnClickListener
+                        }
+                    }
+
+                    if (selectedMethod == ExchangeMethod.MATERIAL) {
+                        if (counterReqId.isBlank()) {
+                            Toast.makeText(
+                                this@TradeDetailActivity,
+                                TradeValidator.ERR_COUNTER_MATERIAL_REQUIRED,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            return@setOnClickListener
+                        }
+                    }
+
+                    val sessErr = TradeValidator.validateCounterSessions(counterSessionList)
+                    if (sessErr != null) {
+                        Toast.makeText(this@TradeDetailActivity, sessErr, Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+
                     dialog.dismiss()
                     performCounterTrade(
                         trade = trade,
                         method = selectedMethod,
-                        points = etPoints.text?.toString()?.toIntOrNull() ?: 0,
-                        reqId = counterReqId,
-                        reqType = counterReqType,
-                        reqTitle = counterReqTitle,
+                        points = if (selectedMethod == ExchangeMethod.POINTS) etPoints.text?.toString()?.toIntOrNull() ?: 0 else 0,
+                        reqId = if (selectedMethod == ExchangeMethod.MATERIAL) counterReqId else "",
+                        reqType = if (selectedMethod == ExchangeMethod.MATERIAL) counterReqType else "",
+                        reqTitle = if (selectedMethod == ExchangeMethod.MATERIAL) counterReqTitle else "",
                         offId = counterOffId,
                         offType = counterOffType,
                         offTitle = counterOffTitle,
-                        newSchedule = pickedSchedule,
+                        newSchedule = counterSessionList.firstOrNull()?.startMillis ?: 0L,
+                        counterSessions = counterSessionList,
                         message = etMessage.text?.toString()?.trim().orEmpty()
                     )
                 }
@@ -1175,7 +1616,7 @@ class TradeDetailActivity : BaseActivity() {
 
     private fun performCounterTrade(
         trade: Trade,
-        method: ExchangeMethod,
+        method: ExchangeMethod?,
         points: Int,
         reqId: String,
         reqType: String,
@@ -1184,6 +1625,7 @@ class TradeDetailActivity : BaseActivity() {
         offType: String,
         offTitle: String,
         newSchedule: Long,
+        counterSessions: List<TradeSession> = emptyList(),
         message: String
     ) {
         setActionsEnabled(false)
@@ -1192,7 +1634,8 @@ class TradeDetailActivity : BaseActivity() {
                 tradeId = trade.id,
                 currentUserEmail = myEmail,
                 newSchedule = newSchedule,
-                counterExchangeMethod = method.value,
+                counterSessions = counterSessions,
+                counterExchangeMethod = method?.value ?: "",
                 counterPoints = points,
                 counterRequestedResourceId = reqId,
                 counterRequestedResourceType = reqType,

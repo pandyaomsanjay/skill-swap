@@ -4,11 +4,15 @@ import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.View
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.bumptech.glide.Glide
 import com.google.android.material.button.MaterialButton
@@ -56,8 +60,8 @@ class TradeRequestActivity : BaseActivity() {
     private var selectedExchangeMethod: ExchangeMethod = ExchangeMethod.MATERIAL
     private var currentBalance: Int = 0
 
-    // ─── Selected schedule ───
-    private var selectedScheduleMillis = 0L
+    // ─── Selected sessions (Multiple sessions upgrade) ───
+    private val proposedSessions = mutableListOf<TradeSession>()
 
     // ─── Views ───
     private lateinit var tvRequestedTitle: TextView
@@ -79,9 +83,10 @@ class TradeRequestActivity : BaseActivity() {
     private lateinit var btnSelectOffered: MaterialButton
     private lateinit var tvSelectedOffered: TextView
 
-    // Schedule
-    private lateinit var tvScheduleValue: TextView
-    private lateinit var btnPickSchedule: MaterialButton
+    // Sessions (Multiple sessions upgrade)
+    private lateinit var llSessionsContainer: LinearLayout
+    private lateinit var tvEmptySessions: TextView
+    private lateinit var btnAddSession: MaterialButton
 
     // Message / send
     private lateinit var etMessage: TextInputEditText
@@ -89,6 +94,15 @@ class TradeRequestActivity : BaseActivity() {
     private lateinit var progressBar: ProgressBar
 
     private val db = FirebaseFirestore.getInstance()
+
+    // ─── Material picker launcher (Result API) ───
+    private val resourcePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            handleResourcePickerResult(result.data!!)
+        }
+    }
 
     // ═════════════════════════════════════════════════════════════
     // LIFECYCLE
@@ -139,6 +153,25 @@ class TradeRequestActivity : BaseActivity() {
         // ── Material picker, schedule, message + send ──
         setupSchedulePicker()
         setupSendButton(myEmail)
+
+        if (savedInstanceState != null) {
+            selectedOfferedResourceId = savedInstanceState.getString("selectedOfferedResourceId", "")
+            selectedOfferedResourceTitle = savedInstanceState.getString("selectedOfferedResourceTitle", "")
+            selectedOfferedResourceType = TradeResourceType.fromString(
+                savedInstanceState.getString("selectedOfferedResourceType")
+            )
+            val methodVal = savedInstanceState.getString("selectedExchangeMethod", ExchangeMethod.MATERIAL.value)
+            selectedExchangeMethod = ExchangeMethod.fromString(methodVal)
+            updateOfferedResourceUi()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("selectedOfferedResourceId", selectedOfferedResourceId)
+        outState.putString("selectedOfferedResourceTitle", selectedOfferedResourceTitle)
+        outState.putString("selectedOfferedResourceType", selectedOfferedResourceType.name)
+        outState.putString("selectedExchangeMethod", selectedExchangeMethod.value)
     }
 
     private fun bindViews() {
@@ -162,9 +195,10 @@ class TradeRequestActivity : BaseActivity() {
         btnSelectOffered = findViewById(R.id.btnSelectOfferedResource)
         tvSelectedOffered = findViewById(R.id.tvSelectedOfferedResource)
 
-        // Schedule
-        tvScheduleValue = findViewById(R.id.tvScheduleValue)
-        btnPickSchedule = findViewById(R.id.btnPickSchedule)
+        // Sessions
+        llSessionsContainer = findViewById(R.id.llSessionsContainer)
+        tvEmptySessions = findViewById(R.id.tvEmptySessions)
+        btnAddSession = findViewById(R.id.btnAddSession)
 
         // Message / send
         etMessage = findViewById(R.id.etMessage)
@@ -264,42 +298,143 @@ class TradeRequestActivity : BaseActivity() {
     // ═════════════════════════════════════════════════════════════
 
     private fun setupSchedulePicker() {
-        // Material picker — consolidated from the old openResourceSelector()
-        // (which was dead code) into this single setup method.
         btnSelectOffered.setOnClickListener {
-            SelectResourceActivity.start(this, SelectResourceActivity.REQ_SELECT)
+            resourcePickerLauncher.launch(
+                Intent(this, SelectResourceActivity::class.java)
+            )
         }
 
-        // Schedule picker
-        tvScheduleValue.setOnClickListener { showDatePicker() }
-        btnPickSchedule.setOnClickListener { showDatePicker() }
+        btnAddSession.setOnClickListener { showSessionDateTimePicker() }
+        renderSessions()
+    }
+
+    private fun handleResourcePickerResult(data: Intent) {
+        val resId = data.getStringExtra(SelectResourceActivity.EXTRA_RESOURCE_ID).orEmpty()
+        val resTitle = data.getStringExtra(SelectResourceActivity.EXTRA_RESOURCE_TITLE).orEmpty()
+        val resType = TradeResourceType.fromString(
+            data.getStringExtra(SelectResourceActivity.EXTRA_RESOURCE_TYPE)
+        )
+
+        if (resId.isNotBlank()) {
+            selectedOfferedResourceId = resId
+            selectedOfferedResourceTitle = resTitle
+            selectedOfferedResourceType = resType
+            updateOfferedResourceUi()
+        }
+    }
+
+    private fun updateOfferedResourceUi() {
+        if (selectedOfferedResourceId.isNotBlank()) {
+            tvSelectedOffered.text =
+                "${selectedOfferedResourceType.emoji} $selectedOfferedResourceTitle"
+            tvSelectedOffered.setTextColor(Color.parseColor("#1B3C53"))
+            tvSelectedOffered.visibility = View.VISIBLE
+            btnSelectOffered.text = "Change Resource"
+        } else {
+            tvSelectedOffered.text = "No resource selected"
+            tvSelectedOffered.setTextColor(Color.parseColor("#456882"))
+            btnSelectOffered.text = "Select Resource to Offer"
+        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-
-        if (requestCode == SelectResourceActivity.REQ_SELECT && resultCode == RESULT_OK) {
-            selectedOfferedResourceId =
-                data?.getStringExtra(SelectResourceActivity.EXTRA_RESOURCE_ID).orEmpty()
-            selectedOfferedResourceTitle =
-                data?.getStringExtra(SelectResourceActivity.EXTRA_RESOURCE_TITLE).orEmpty()
-            selectedOfferedResourceType = TradeResourceType.fromString(
-                data?.getStringExtra(SelectResourceActivity.EXTRA_RESOURCE_TYPE)
-            )
-
-            if (selectedOfferedResourceId.isNotBlank()) {
-                tvSelectedOffered.text =
-                    "${selectedOfferedResourceType.emoji} $selectedOfferedResourceTitle"
-            } else {
-                tvSelectedOffered.text = "No resource selected"
-            }
+        if (requestCode == SelectResourceActivity.REQ_SELECT && resultCode == RESULT_OK && data != null) {
+            handleResourcePickerResult(data)
         }
     }
 
-    private fun showDatePicker() {
+    private fun renderSessions() {
+        llSessionsContainer.removeAllViews()
+        if (proposedSessions.isEmpty()) {
+            tvEmptySessions.visibility = View.VISIBLE
+            return
+        }
+        tvEmptySessions.visibility = View.GONE
+
+        val dp8 = (8 * resources.displayMetrics.density).toInt()
+        val dp10 = (10 * resources.displayMetrics.density).toInt()
+        val dp12 = (12 * resources.displayMetrics.density).toInt()
+
+        proposedSessions.forEachIndexed { index, session ->
+            val card = com.google.android.material.card.MaterialCardView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp8 }
+                radius = dp12.toFloat()
+                cardElevation = 0f
+                strokeWidth = (1 * resources.displayMetrics.density).toInt()
+                setStrokeColor(Color.parseColor("#E2E8F0"))
+                setCardBackgroundColor(Color.parseColor("#F8FAFC"))
+            }
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(dp12, dp10, dp12, dp10)
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+
+            val textLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val tvTitle = TextView(this).apply {
+                text = "Session ${index + 1} • ${session.formattedFullDate}"
+                setTextColor(Color.parseColor("#1B3C53"))
+                textSize = 13.5f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }
+
+            val tvTime = TextView(this).apply {
+                text = "${session.formattedTimeRange} (${session.durationMinutes} min)"
+                setTextColor(Color.parseColor("#456882"))
+                textSize = 12f
+                setPadding(0, (2 * resources.displayMetrics.density).toInt(), 0, 0)
+            }
+
+            textLayout.addView(tvTitle)
+            textLayout.addView(tvTime)
+            row.addView(textLayout)
+
+            // Edit button
+            val btnEdit = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                text = "Edit"
+                textSize = 12f
+                isAllCaps = false
+                setTextColor(Color.parseColor("#456882"))
+                setPadding(dp8, 0, dp8, 0)
+                setOnClickListener { showSessionDateTimePicker(session) }
+            }
+            row.addView(btnEdit)
+
+            // Remove button
+            val btnRemove = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                text = "✕"
+                textSize = 14f
+                setTextColor(Color.parseColor("#DC2626"))
+                setPadding(dp8, 0, dp8, 0)
+                setOnClickListener {
+                    proposedSessions.remove(session)
+                    renderSessions()
+                }
+            }
+            row.addView(btnRemove)
+
+            card.addView(row)
+            llSessionsContainer.addView(card)
+        }
+    }
+
+    private fun showSessionDateTimePicker(existing: TradeSession? = null) {
         val cal = Calendar.getInstance()
+        if (existing != null && existing.startMillis > 0L) {
+            cal.timeInMillis = existing.startMillis
+        }
+
         DatePickerDialog(
             this,
             { _, y, m, d ->
@@ -308,7 +443,7 @@ class TradeRequestActivity : BaseActivity() {
                     set(Calendar.MONTH, m)
                     set(Calendar.DAY_OF_MONTH, d)
                 }
-                showTimePicker(picked)
+                showTimePickerForSession(picked, existing)
             },
             cal.get(Calendar.YEAR),
             cal.get(Calendar.MONTH),
@@ -318,7 +453,17 @@ class TradeRequestActivity : BaseActivity() {
         }.show()
     }
 
-    private fun showTimePicker(dateCal: Calendar) {
+    private fun showTimePickerForSession(dateCal: Calendar, existing: TradeSession? = null) {
+        val defaultHour = if (existing != null && existing.startMillis > 0L) {
+            val c = Calendar.getInstance().apply { timeInMillis = existing.startMillis }
+            c.get(Calendar.HOUR_OF_DAY)
+        } else dateCal.get(Calendar.HOUR_OF_DAY)
+
+        val defaultMin = if (existing != null && existing.startMillis > 0L) {
+            val c = Calendar.getInstance().apply { timeInMillis = existing.startMillis }
+            c.get(Calendar.MINUTE)
+        } else dateCal.get(Calendar.MINUTE)
+
         TimePickerDialog(
             this,
             { _, h, min ->
@@ -328,20 +473,64 @@ class TradeRequestActivity : BaseActivity() {
                 dateCal.set(Calendar.MILLISECOND, 0)
 
                 if (dateCal.timeInMillis <= System.currentTimeMillis()) {
-                    Toast.makeText(
-                        this,
-                        TradeValidator.ERR_PAST_TIME,
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    Toast.makeText(this, TradeValidator.ERR_PAST_TIME, Toast.LENGTH_SHORT).show()
                     return@TimePickerDialog
                 }
-                selectedScheduleMillis = dateCal.timeInMillis
-                tvScheduleValue.text = formatSchedule(selectedScheduleMillis)
+
+                showDurationPicker(dateCal.timeInMillis, existing)
             },
-            dateCal.get(Calendar.HOUR_OF_DAY),
-            dateCal.get(Calendar.MINUTE),
+            defaultHour,
+            defaultMin,
             false
         ).show()
+    }
+
+    private fun showDurationPicker(startMillis: Long, existing: TradeSession? = null) {
+        val options = arrayOf("30 minutes", "45 minutes", "60 minutes", "90 minutes", "120 minutes")
+        val durations = intArrayOf(30, 45, 60, 90, 120)
+        var selectedIdx = 2 // default 60 min
+        if (existing != null) {
+            val idx = durations.indexOf(existing.durationMinutes)
+            if (idx >= 0) selectedIdx = idx
+        }
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Session Duration")
+            .setSingleChoiceItems(options, selectedIdx) { dialog, which ->
+                val durationMin = durations[which]
+                val endMillis = startMillis + (durationMin * 60 * 1000L)
+                val newSess = TradeSession(
+                    id = existing?.id ?: "sess_${System.currentTimeMillis()}",
+                    startMillis = startMillis,
+                    durationMinutes = durationMin,
+                    endMillis = endMillis,
+                    status = TradeSessionStatus.PROPOSED.value
+                )
+
+                if (existing != null) {
+                    val idx = proposedSessions.indexOfFirst { it.id == existing.id }
+                    if (idx >= 0) proposedSessions[idx] = newSess else proposedSessions.add(newSess)
+                } else {
+                    proposedSessions.add(newSess)
+                }
+
+                proposedSessions.sortBy { it.startMillis }
+                val overlapError = TradeValidator.validateSessions(proposedSessions)
+                if (overlapError != null) {
+                    if (existing != null) {
+                        val idx = proposedSessions.indexOfFirst { it.id == newSess.id }
+                        if (idx >= 0) proposedSessions[idx] = existing
+                    } else {
+                        proposedSessions.remove(newSess)
+                    }
+                    Toast.makeText(this, overlapError, Toast.LENGTH_LONG).show()
+                } else {
+                    renderSessions()
+                }
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ═════════════════════════════════════════════════════════════
@@ -403,10 +592,16 @@ class TradeRequestActivity : BaseActivity() {
 
                 message = message,
                 status = TradeStatus.PENDING.value,
-                proposedSchedule = selectedScheduleMillis
+                proposedSchedule = proposedSessions.firstOrNull()?.startMillis ?: 0L,
+                sessions = proposedSessions.toList()
             )
 
             // ── 3. Client-side pre-flight validation ──
+            if (proposedSessions.isEmpty()) {
+                Toast.makeText(this, "Please propose at least one session date and time", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
             val preflightError = TradeValidator.validateNewTrade(trade)
             if (preflightError != null) {
                 Toast.makeText(this, preflightError, Toast.LENGTH_LONG).show()
@@ -453,7 +648,7 @@ class TradeRequestActivity : BaseActivity() {
         progressBar.visibility = if (loading) View.VISIBLE else View.GONE
         btnSend.isEnabled = !loading
         btnSelectOffered.isEnabled = !loading
-        btnPickSchedule.isEnabled = !loading
+        btnAddSession.isEnabled = !loading
         etMessage.isEnabled = !loading
         toggleExchangeMethod.isEnabled = !loading
         etOfferPoints.isEnabled = !loading

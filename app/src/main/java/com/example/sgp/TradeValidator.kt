@@ -54,9 +54,47 @@ object TradeValidator {
         // NEW: validate the exchange side (points vs material) BEFORE the rest
         validateExchangeMethod(trade)?.let { return it }
 
-        if (trade.proposedSchedule <= 0L) return ERR_NO_SCHEDULE
-        if (trade.proposedSchedule <= System.currentTimeMillis()) return ERR_PAST_TIME
+        if (trade.sessions.isNotEmpty()) {
+            validateSessions(trade.sessions)?.let { return it }
+        } else {
+            if (trade.proposedSchedule <= 0L) return ERR_NO_SCHEDULE
+            if (trade.proposedSchedule <= System.currentTimeMillis()) return ERR_PAST_TIME
+        }
         return null
+    }
+
+    /**
+     * Validates multiple proposed sessions:
+     * - Every session must have a positive future start timestamp.
+     * - Every session must have duration > 0.
+     * - Sessions within the same trade must not overlap.
+     */
+    fun validateSessions(sessions: List<TradeSession>): String? {
+        if (sessions.isEmpty()) return ERR_NO_SCHEDULE
+        val now = System.currentTimeMillis()
+        for (session in sessions) {
+            if (session.startMillis <= 0L) return ERR_NO_SCHEDULE
+            if (session.startMillis <= now) return ERR_PAST_TIME
+            if (session.durationMinutes <= 0) return "Session duration must be greater than zero."
+        }
+
+        val sorted = sessions.sortedBy { it.startMillis }
+        for (i in 0 until sorted.size - 1) {
+            val curr = sorted[i]
+            val next = sorted[i + 1]
+            if (curr.effectiveEndMillis > next.startMillis) {
+                return "Scheduled sessions cannot overlap."
+            }
+        }
+        return null
+    }
+
+    /**
+     * Validates counter sessions during schedule negotiation.
+     */
+    fun validateCounterSessions(sessions: List<TradeSession>): String? {
+        if (sessions.isEmpty()) return "Please propose at least one session."
+        return validateSessions(sessions)
     }
 
     /**
@@ -87,8 +125,16 @@ object TradeValidator {
         counterExchangeMethod: String,
         counterPoints: Int,
         counterRequestedResourceId: String,
-        counterOfferedResourceId: String
+        counterOfferedResourceId: String,
+        counterSessions: List<TradeSession> = emptyList(),
+        newSchedule: Long = 0L
     ): String? {
+        if (counterExchangeMethod.isBlank()) {
+            if (counterSessions.isEmpty() && newSchedule <= 0L) {
+                return ERR_NO_COUNTER
+            }
+            return null
+        }
         return when (counterExchangeMethod) {
             ExchangeMethod.POINTS.value ->
                 if (counterPoints <= 0) ERR_COUNTER_POINTS_POSITIVE else null
@@ -103,6 +149,20 @@ object TradeValidator {
         }
     }
 
+    fun validateCounterOffer(
+        counterExchangeMethod: String,
+        counterPoints: Int,
+        counterRequestedResourceId: String,
+        counterOfferedResourceId: String
+    ): String? = validateCounterOffer(
+        counterExchangeMethod,
+        counterPoints,
+        counterRequestedResourceId,
+        counterOfferedResourceId,
+        emptyList(),
+        0L
+    )
+
     // ═══════════════════════════════════════════════════════════════
     // Exception → user-facing message mapping
     // ═══════════════════════════════════════════════════════════════
@@ -116,13 +176,14 @@ object TradeValidator {
         return when {
             // ── existing branches ──
             raw.contains("self", ignoreCase = true) -> ERR_SELF_TRADE
-            raw.contains("already have", ignoreCase = true) -> ERR_DUPLICATE
+            raw.contains("conflict", ignoreCase = true)
+                    || raw.contains("trade at that time", ignoreCase = true) -> ERR_SCHEDULE_TAKEN
+            raw.contains("active trade request", ignoreCase = true)
+                    || raw.contains("already have", ignoreCase = true) -> ERR_DUPLICATE
             raw.contains("counter-schedule has already", ignoreCase = true)
                     || raw.contains("counter-offer has already", ignoreCase = true) -> ERR_COUNTER_ALREADY
             raw.contains("future time", ignoreCase = true)
                     || raw.contains("already passed", ignoreCase = true) -> ERR_PAST_TIME
-            raw.contains("conflict", ignoreCase = true)
-                    || raw.contains("already have a trade at that time", ignoreCase = true) -> ERR_SCHEDULE_TAKEN
             raw.contains("Only the receiver", ignoreCase = true)
                     || raw.contains("Only the requester", ignoreCase = true)
                     || raw.contains("not part of this trade", ignoreCase = true)

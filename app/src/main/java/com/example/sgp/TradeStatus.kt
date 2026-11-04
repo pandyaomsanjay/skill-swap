@@ -21,9 +21,9 @@ enum class TradeStatus(val value: String) {
 
         /** Returns true if [from] -> [to] is a legal transition. */
         fun isValidTransition(from: TradeStatus, to: TradeStatus): Boolean = when (from) {
-            PENDING -> to in listOf(ACCEPTED, COUNTER_PROPOSED, REJECTED, CANCELLED, EXPIRED)
-            COUNTER_PROPOSED -> to in listOf(ACCEPTED, REJECTED, CANCELLED, EXPIRED)
-            ACCEPTED -> to in listOf(SCHEDULE_FINALIZED, CANCELLED)
+            PENDING -> to in listOf(ACCEPTED, SCHEDULE_FINALIZED, COUNTER_PROPOSED, REJECTED, CANCELLED, EXPIRED)
+            COUNTER_PROPOSED -> to in listOf(ACCEPTED, SCHEDULE_FINALIZED, REJECTED, CANCELLED, EXPIRED)
+            ACCEPTED -> to in listOf(SCHEDULE_FINALIZED, CANCELLED, COMPLETED)
             SCHEDULE_FINALIZED -> to in listOf(COMPLETED, CANCELLED)
             COMPLETED, CANCELLED, REJECTED, EXPIRED -> false // terminal states
         }

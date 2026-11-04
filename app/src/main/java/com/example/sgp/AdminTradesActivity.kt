@@ -190,7 +190,8 @@ class AdminTradesActivity : BaseActivity() {
             when (currentTab) {
                 TradeTab.ALL -> true
                 TradeTab.PENDING -> trade.status.equals("pending", ignoreCase = true)
-                TradeTab.ACCEPTED -> trade.status.equals("accepted", ignoreCase = true)
+                TradeTab.ACCEPTED -> trade.status.equals("accepted", ignoreCase = true) ||
+                        trade.status.equals("schedule_finalized", ignoreCase = true)
                 TradeTab.COMPLETED -> trade.status.equals("completed", ignoreCase = true)
                 TradeTab.CANCELLED -> trade.status.equals("cancelled", ignoreCase = true) ||
                         trade.status.equals("rejected", ignoreCase = true)
@@ -311,7 +312,8 @@ class AdminTradesActivity : BaseActivity() {
         })
 
         val isPending = trade.status.equals("pending", ignoreCase = true)
-        val isAccepted = trade.status.equals("accepted", ignoreCase = true)
+        val isAccepted = trade.status.equals("accepted", ignoreCase = true) ||
+                trade.status.equals("schedule_finalized", ignoreCase = true)
 
         fun addRow(emoji: String, label: String, textColor: Int = sheetPrimaryText, action: () -> Unit) {
             val outValue = android.util.TypedValue()

@@ -7,14 +7,19 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.PopupMenu
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import com.bumptech.glide.Glide
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
@@ -147,13 +152,17 @@ class MySkillsActivity : BaseActivity() {
             .get()
             .addOnSuccessListener { snapshot ->
                 skillsContainer.removeAllViews()
-                if (snapshot.isEmpty) {
+                val skills = snapshot.documents.mapNotNull { doc ->
+                    doc.toObject(Skill::class.java)?.apply { id = doc.id }
+                }.filter { it.isActive && !it.isDeleted }
+
+                if (skills.isEmpty()) {
                     tvNoSkills.visibility = View.VISIBLE
                     tvNoSkills.text = "No skills added yet. Tap 'Add New Skill' to get started."
                 } else {
                     tvNoSkills.visibility = View.GONE
-                    snapshot.documents.forEach { doc ->
-                        doc.toObject(Skill::class.java)?.let { addSkillView(it) }
+                    skills.forEach { skill ->
+                        addSkillView(skill)
                     }
                 }
             }
@@ -169,6 +178,7 @@ class MySkillsActivity : BaseActivity() {
         val tvTitle = view.findViewById<TextView>(R.id.tvSkillTitle)
         val tvCredits = view.findViewById<TextView>(R.id.tvSkillCredits)
         val ivPlay = view.findViewById<ImageView>(R.id.ivPlayIcon)
+        val btnOverflow = view.findViewById<ImageView>(R.id.btnSkillOverflow)
 
         tvTitle.text = skill.title
         tvCredits.text = "${skill.credits} credits"
@@ -208,6 +218,9 @@ class MySkillsActivity : BaseActivity() {
         val clickListener = View.OnClickListener { openSkill(skill) }
         view.setOnClickListener(clickListener)
         ivPlay.setOnClickListener(clickListener)
+        btnOverflow?.setOnClickListener {
+            showSkillActionMenu(skill, it)
+        }
 
         skillsContainer.addView(view)
     }
@@ -223,6 +236,134 @@ class MySkillsActivity : BaseActivity() {
         view.findViewById<ImageView>(R.id.ivPlayIcon)?.imageTintList = ColorStateList.valueOf(
             if (isDark) darkChevronTint else lightChevronTint
         )
+        view.findViewById<ImageView>(R.id.btnSkillOverflow)?.imageTintList = ColorStateList.valueOf(
+            if (isDark) darkChevronTint else lightChevronTint
+        )
+    }
+
+    private fun showSkillActionMenu(skill: Skill, anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, 1, 0, "✏️ Edit Resource")
+        popup.menu.add(0, 2, 1, "🗑️ Delete Resource")
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> {
+                    startActivity(EditSkillActivity.createIntent(this, skill.id))
+                    true
+                }
+                2 -> {
+                    confirmDeleteSkill(skill)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun confirmDeleteSkill(skill: Skill) {
+        val pad = dp(20)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(if (isDarkModeEnabled) darkCardBg else Color.WHITE)
+            }
+        }
+
+        root.addView(TextView(this).apply {
+            text = "🗑️"
+            textSize = 28f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        })
+
+        root.addView(TextView(this).apply {
+            text = "Delete Resource?"
+            setTextColor(if (isDarkModeEnabled) darkTextPrimary else lightTextPrimary)
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+
+        root.addView(TextView(this).apply {
+            text = "Are you sure you want to remove \"${skill.title}\"? If this resource is referenced in existing or active trades, it will be safely archived to preserve trade history."
+            setTextColor(if (isDarkModeEnabled) darkTextSecondary else lightTextSecondary)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(18)
+            }
+        })
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        val buttonRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnCancel = TextView(this).apply {
+            text = getString(R.string.cancel)
+            setTextColor(if (isDarkModeEnabled) darkTextSecondary else lightTextSecondary)
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(if (isDarkModeEnabled) darkCardStroke else lightScreenBg)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        val btnConfirm = TextView(this).apply {
+            text = "Delete"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(Color.parseColor("#DC2626"))
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dialog.dismiss()
+                lifecycleScope.launch {
+                    val result = SkillManager.deleteSkill(skill.id, currentUserEmail)
+                    if (result.isSuccess) {
+                        val deleteResult = result.getOrNull()
+                        Toast.makeText(this@MySkillsActivity, deleteResult?.message ?: "Resource removed", Toast.LENGTH_SHORT).show()
+                        loadUserSkills()
+                    } else {
+                        Toast.makeText(
+                            this@MySkillsActivity,
+                            "Failed to delete: ${result.exceptionOrNull()?.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+
+        buttonRow.addView(
+            btnCancel,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        buttonRow.addView(btnConfirm, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(buttonRow)
+
+        dialog.show()
     }
 
     private fun openSkill(skill: Skill) {

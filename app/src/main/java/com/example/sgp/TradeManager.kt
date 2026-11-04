@@ -56,13 +56,32 @@ object TradeManager {
             "You cannot trade with your own resource"
         }
         require(trade.requestedResourceId.isNotBlank()) { "Missing requested resource" }
-        require(trade.proposedSchedule > 0L) { "Please pick a date and time" }
-        require(trade.proposedSchedule > System.currentTimeMillis()) {
-            "Scheduled time must be in the future"
+
+        val sessionsToSave = if (trade.sessions.isNotEmpty()) {
+            trade.sessions.mapIndexed { idx, s ->
+                val sid = if (s.id.isBlank()) "sess_${idx + 1}_${System.currentTimeMillis()}" else s.id
+                s.copy(id = sid, status = TradeSessionStatus.PROPOSED.value)
+            }
+        } else if (trade.proposedSchedule > 0L) {
+            listOf(
+                TradeSession(
+                    id = "sess_1_${System.currentTimeMillis()}",
+                    startMillis = trade.proposedSchedule,
+                    durationMinutes = 60,
+                    endMillis = trade.proposedSchedule + 3600000L,
+                    status = TradeSessionStatus.PROPOSED.value
+                )
+            )
+        } else emptyList()
+
+        TradeValidator.validateSessions(sessionsToSave)?.let { throw IllegalArgumentException(it) }
+
+        for (sess in sessionsToSave) {
+            require(isUserAvailable(trade.requesterId, sess.startMillis)) {
+                "You already have another trade at that time (${sess.formattedTimeRange})"
+            }
         }
-        require(isUserAvailable(trade.requesterId, trade.proposedSchedule)) {
-            "You already have another trade at that time"
-        }
+        val firstSchedule = sessionsToSave.first().startMillis
 
         // Validate the exchange side (POINTS vs MATERIAL)
         TradeValidator.validateExchangeMethod(trade)?.let { throw IllegalStateException(it) }
@@ -120,6 +139,8 @@ object TradeManager {
             status = TradeStatus.PENDING.value,
             createdAt = java.util.Date(now),
             updatedAt = java.util.Date(now),
+            proposedSchedule = firstSchedule,
+            sessions = sessionsToSave,
             requesterSkill = legacyOfferedText,
             receiverSkill = trade.requestedResourceTitle,
             skillOffered = legacyOfferedText,
@@ -157,14 +178,23 @@ object TradeManager {
         require(snap.exists()) { "Trade not found" }
         val preTrade = snap.toObject(Trade::class.java)
             ?: throw IllegalStateException("Invalid trade")
-        val schedule = if (preTrade.counterSchedule > 0L)
-            preTrade.counterSchedule else preTrade.proposedSchedule
-        require(schedule > System.currentTimeMillis()) { "Scheduled time has already passed" }
-        require(isUserAvailable(preTrade.requesterId, schedule)) {
-            "The requester has a conflict at that time"
+        val sessionsToFinalize = if (preTrade.counterSessions.isNotEmpty()) {
+            preTrade.counterSessions.map { it.copy(status = TradeSessionStatus.CONFIRMED.value) }
+        } else {
+            preTrade.effectiveProposedSessions.map { it.copy(status = TradeSessionStatus.CONFIRMED.value) }
         }
-        require(isUserAvailable(preTrade.receiverId, schedule)) {
-            "You already have a trade at that time"
+        val schedule = sessionsToFinalize.firstOrNull()?.startMillis ?:
+            if (preTrade.counterSchedule > 0L) preTrade.counterSchedule else preTrade.proposedSchedule
+
+        require(schedule > System.currentTimeMillis()) { "Scheduled time has already passed" }
+
+        for (sess in sessionsToFinalize) {
+            require(isUserAvailable(preTrade.requesterId, sess.startMillis, excludeTradeId = tradeId)) {
+                "The requester has a conflict at that time (${sess.formattedTimeRange})"
+            }
+            require(isUserAvailable(preTrade.receiverId, sess.startMillis, excludeTradeId = tradeId)) {
+                "You already have a trade at that time (${sess.formattedTimeRange})"
+            }
         }
 
         var requesterEmail = ""
@@ -196,18 +226,31 @@ object TradeManager {
             val finalPts = if (trade.isPointsExchange) trade.offeredPoints else 0
 
             val now = System.currentTimeMillis()
+            val deadline = TradeChatManager.calculateChatClosingDeadline(
+                trade.copy(
+                    finalizedSchedule = schedule,
+                    finalizedSessions = sessionsToFinalize,
+                    status = TradeStatus.SCHEDULE_FINALIZED.value,
+                    respondedAt = now
+                )
+            )
             tx.update(
                 ref,
                 mapOf(
                     "status" to TradeStatus.SCHEDULE_FINALIZED.value,
                     "finalizedSchedule" to schedule,
+                    "finalizedSessions" to sessionsToFinalize,
                     "finalExchangeMethod" to finalMethod,
                     "finalPoints" to finalPts,
                     "respondedAt" to now,
-                    "updatedAt" to Timestamp(now / 1000, 0)
+                    "updatedAt" to Timestamp(now / 1000, 0),
+                    "isActive" to true,
+                    "chatClosingDeadline" to deadline
                 )
             )
         }.await()
+
+        initTradeChat(tradeId, requesterEmail, currentUserEmail)
 
         sendTradeNotification(
             userId = requesterEmail,
@@ -244,25 +287,34 @@ object TradeManager {
         counterOfferedResourceId: String = "",
         counterOfferedResourceType: String = "",
         counterOfferedResourceTitle: String = "",
+        counterSessions: List<TradeSession> = emptyList(),
         message: String = ""
     ): Result<Unit> = runCatching {
         // Pre-validate the counter payload
         TradeValidator.validateCounterOffer(
             counterExchangeMethod, counterPoints,
-            counterRequestedResourceId, counterOfferedResourceId
+            counterRequestedResourceId, counterOfferedResourceId,
+            counterSessions, newSchedule
         )?.let { throw IllegalArgumentException(it) }
 
-        if (newSchedule > 0) {
+        if (counterSessions.isNotEmpty()) {
+            TradeValidator.validateCounterSessions(counterSessions)?.let { throw IllegalArgumentException(it) }
+            for (sess in counterSessions) {
+                require(isUserAvailable(currentUserEmail, sess.startMillis, excludeTradeId = tradeId)) {
+                    "You already have a trade at that time (${sess.formattedTimeRange})"
+                }
+            }
+        } else if (newSchedule > 0) {
             require(newSchedule > System.currentTimeMillis()) {
                 "Counter schedule must be in the future"
             }
-            require(isUserAvailable(currentUserEmail, newSchedule)) {
+            require(isUserAvailable(currentUserEmail, newSchedule, excludeTradeId = tradeId)) {
                 "You already have a trade at that time"
             }
         }
 
-        var requesterEmail = ""
-        var receiverName = ""
+        var counterpartEmail = ""
+        var senderName = ""
 
         db.runTransaction { tx ->
             val ref = db.collection("trades").document(tradeId)
@@ -272,47 +324,56 @@ object TradeManager {
             val trade = snap.toObject(Trade::class.java)
                 ?: throw IllegalStateException("Invalid trade")
 
-            require(trade.receiverId.equals(currentUserEmail, ignoreCase = true)) {
-                "Only the receiver can counter"
-            }
-            require(trade.statusEnum == TradeStatus.PENDING) {
-                "Counter is only allowed while the trade is pending"
-            }
-            require(trade.counterSchedule == 0L && trade.counterExchangeMethod.isBlank()) {
-                "A counter-offer has already been sent"
+            val isReceiver = trade.receiverId.equals(currentUserEmail, ignoreCase = true)
+            val isRequester = trade.requesterId.equals(currentUserEmail, ignoreCase = true)
+            val canCounter = (trade.statusEnum == TradeStatus.PENDING && isReceiver) ||
+                    (trade.statusEnum == TradeStatus.COUNTER_PROPOSED && isRequester)
+
+            require(canCounter) {
+                "You cannot counter this trade in its current state"
             }
 
-            requesterEmail = trade.requesterId
-            receiverName = trade.receiverName
+            counterpartEmail = if (isReceiver) trade.requesterId else trade.receiverId
+            senderName = if (isReceiver) trade.receiverName else trade.requesterName
 
             val now = System.currentTimeMillis()
             val updates = mutableMapOf<String, Any>(
                 "status" to TradeStatus.COUNTER_PROPOSED.value,
                 "respondedAt" to now,
-                "updatedAt" to Timestamp(now / 1000, 0),
-                "counterExchangeMethod" to counterExchangeMethod
+                "updatedAt" to Timestamp(now / 1000, 0)
             )
-            if (newSchedule > 0) updates["counterSchedule"] = newSchedule
-            if (message.isNotBlank()) updates["counterMessage"] = message
-
-            if (counterExchangeMethod == ExchangeMethod.POINTS.value) {
-                updates["counterOfferedPoints"] = counterPoints
-            } else {
-                updates["counterRequestedResourceId"] = counterRequestedResourceId
-                updates["counterRequestedResourceType"] = counterRequestedResourceType
-                updates["counterRequestedResourceTitle"] = counterRequestedResourceTitle
-                updates["counterOfferedResourceId"] = counterOfferedResourceId
-                updates["counterOfferedResourceType"] = counterOfferedResourceType
-                updates["counterOfferedResourceTitle"] = counterOfferedResourceTitle
+            if (counterExchangeMethod.isNotBlank()) {
+                updates["counterExchangeMethod"] = counterExchangeMethod
+                if (counterExchangeMethod == ExchangeMethod.POINTS.value) {
+                    updates["counterOfferedPoints"] = counterPoints
+                } else {
+                    updates["counterRequestedResourceId"] = counterRequestedResourceId
+                    updates["counterRequestedResourceType"] = counterRequestedResourceType
+                    updates["counterRequestedResourceTitle"] = counterRequestedResourceTitle
+                    updates["counterOfferedResourceId"] = counterOfferedResourceId
+                    updates["counterOfferedResourceType"] = counterOfferedResourceType
+                    updates["counterOfferedResourceTitle"] = counterOfferedResourceTitle
+                }
             }
+            if (counterSessions.isNotEmpty()) {
+                val markedSessions = counterSessions.mapIndexed { idx, s ->
+                    val sid = if (s.id.isBlank()) "sess_c_${idx + 1}_$now" else s.id
+                    s.copy(id = sid, status = TradeSessionStatus.COUNTERED.value)
+                }
+                updates["counterSessions"] = markedSessions
+                updates["counterSchedule"] = markedSessions.first().startMillis
+            } else if (newSchedule > 0) {
+                updates["counterSchedule"] = newSchedule
+            }
+            if (message.isNotBlank()) updates["counterMessage"] = message
 
             tx.update(ref, updates)
         }.await()
 
         sendTradeNotification(
-            userId = requesterEmail,
+            userId = counterpartEmail,
             title = "Counter Offer Received",
-            message = "${receiverName.ifBlank { "The receiver" }} proposed a counter offer.",
+            message = "${senderName.ifBlank { "Your partner" }} proposed a counter offer.",
             type = "trade_counter",
             tradeId = tradeId
         )
@@ -366,14 +427,23 @@ object TradeManager {
         require(snap.exists()) { "Trade not found" }
         val preTrade = snap.toObject(Trade::class.java)
             ?: throw IllegalStateException("Invalid trade")
-        val schedule = if (preTrade.counterSchedule > 0L)
-            preTrade.counterSchedule else preTrade.proposedSchedule
-        require(schedule > System.currentTimeMillis()) { "Counter time has already passed" }
-        require(isUserAvailable(preTrade.requesterId, schedule)) {
-            "You have a conflict at that time"
+        val sessionsToFinalize = if (preTrade.counterSessions.isNotEmpty()) {
+            preTrade.counterSessions.map { it.copy(status = TradeSessionStatus.CONFIRMED.value) }
+        } else {
+            preTrade.effectiveCounterSessions.map { it.copy(status = TradeSessionStatus.CONFIRMED.value) }
         }
-        require(isUserAvailable(preTrade.receiverId, schedule)) {
-            "The receiver has a conflict at that time"
+        val schedule = sessionsToFinalize.firstOrNull()?.startMillis ?:
+            if (preTrade.counterSchedule > 0L) preTrade.counterSchedule else preTrade.proposedSchedule
+
+        require(schedule > System.currentTimeMillis()) { "Counter time has already passed" }
+
+        for (sess in sessionsToFinalize) {
+            require(isUserAvailable(preTrade.requesterId, sess.startMillis, excludeTradeId = tradeId)) {
+                "You have a conflict at that time (${sess.formattedTimeRange})"
+            }
+            require(isUserAvailable(preTrade.receiverId, sess.startMillis, excludeTradeId = tradeId)) {
+                "The receiver has a conflict at that time (${sess.formattedTimeRange})"
+            }
         }
 
         var receiverEmail = ""
@@ -395,24 +465,43 @@ object TradeManager {
 
             receiverEmail = trade.receiverId
 
-            // Finalize based on the COUNTER's exchange method
-            val finalMethod = if (trade.isCounterPoints)
-                ExchangeMethod.POINTS.value else ExchangeMethod.MATERIAL.value
-            val finalPts = if (trade.isCounterPoints) trade.counterOfferedPoints else 0
+            // Finalize based on the COUNTER's exchange method (or preserve original if schedule-only counter)
+            val finalMethod = when {
+                trade.counterExchangeMethod.isNotBlank() ->
+                    if (trade.isCounterPoints) ExchangeMethod.POINTS.value else ExchangeMethod.MATERIAL.value
+                trade.exchangeMethod.isNotBlank() -> trade.exchangeMethod
+                else -> ExchangeMethod.MATERIAL.value
+            }
+            val finalPts = if (finalMethod == ExchangeMethod.POINTS.value) {
+                if (trade.counterExchangeMethod.isNotBlank()) trade.counterOfferedPoints else trade.offeredPoints
+            } else 0
 
             val now = System.currentTimeMillis()
+            val deadline = TradeChatManager.calculateChatClosingDeadline(
+                trade.copy(
+                    finalizedSchedule = schedule,
+                    finalizedSessions = sessionsToFinalize,
+                    status = TradeStatus.SCHEDULE_FINALIZED.value,
+                    respondedAt = now
+                )
+            )
             tx.update(
                 ref,
                 mapOf(
                     "status" to TradeStatus.SCHEDULE_FINALIZED.value,
                     "finalizedSchedule" to schedule,
+                    "finalizedSessions" to sessionsToFinalize,
                     "finalExchangeMethod" to finalMethod,
                     "finalPoints" to finalPts,
                     "respondedAt" to now,
-                    "updatedAt" to Timestamp(now / 1000, 0)
+                    "updatedAt" to Timestamp(now / 1000, 0),
+                    "isActive" to true,
+                    "chatClosingDeadline" to deadline
                 )
             )
         }.await()
+
+        initTradeChat(tradeId, currentUserEmail, receiverEmail)
 
         sendTradeNotification(
             userId = receiverEmail,
@@ -684,7 +773,11 @@ object TradeManager {
      * A user is "unavailable" if any ACTIVE trade they're part of has an
      * effective schedule within ±30 min of [timestamp].
      */
-    suspend fun isUserAvailable(userId: String, timestamp: Long): Boolean {
+    suspend fun isUserAvailable(
+        userId: String,
+        timestamp: Long,
+        excludeTradeId: String? = null
+    ): Boolean {
         if (userId.isBlank() || timestamp <= 0L) return true
         val window = 30L * 60 * 1000
 
@@ -705,13 +798,23 @@ object TradeManager {
                 .whereIn("status", activeStatuses)
                 .get().await()
 
-            val all = (asRequester.documents + asReceiver.documents).mapNotNull {
-                it.toObject(Trade::class.java)
-            }
+            val allDocs = asRequester.documents + asReceiver.documents
+            val all = allDocs
+                .filter { doc -> excludeTradeId == null || doc.id != excludeTradeId }
+                .mapNotNull { doc ->
+                    doc.toObject(Trade::class.java)?.copy(id = doc.id)
+                }
 
             all.none { t ->
-                val s = t.effectiveSchedule
-                s > 0L && kotlin.math.abs(s - timestamp) < window
+                val sessionsToCheck = t.effectiveSessions
+                if (sessionsToCheck.isNotEmpty()) {
+                    sessionsToCheck.any { sess ->
+                        sess.startMillis > 0L && kotlin.math.abs(sess.startMillis - timestamp) < window
+                    }
+                } else {
+                    val s = t.effectiveSchedule
+                    s > 0L && kotlin.math.abs(s - timestamp) < window
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "isUserAvailable failed — defaulting to available", e)
@@ -812,5 +915,27 @@ object TradeManager {
         )
         db.collection("notifications").add(payload)
             .addOnFailureListener { e -> Log.e(TAG, "Notification write failed", e) }
+    }
+
+    private suspend fun initTradeChat(tradeId: String, userA: String, userB: String) {
+        try {
+            val messagesRef = db.collection("trades").document(tradeId).collection("messages")
+            val existing = messagesRef.limit(1).get().await()
+            if (existing.isEmpty) {
+                val sysMsg = TradeChatMessage(
+                    id = messagesRef.document().id,
+                    tradeId = tradeId,
+                    senderId = "system",
+                    senderName = "SkillSwap",
+                    text = "Trade accepted! This is your dedicated space to discuss sessions and share learning materials or meeting links.",
+                    timestamp = System.currentTimeMillis(),
+                    messageType = TradeChatMessage.TYPE_SYSTEM
+                )
+                messagesRef.document(sysMsg.id).set(sysMsg).await()
+                Log.d(TAG, "Initialized trade chat for $tradeId")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to initialize trade chat message for $tradeId", e)
+        }
     }
 }

@@ -432,6 +432,13 @@
                         android:textStyle="bold" />
 
                     <LinearLayout
+                        android:id="@+id/llProposedSessions"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:layout_marginTop="6dp" />
+
+                    <LinearLayout
                         android:id="@+id/cardCounter"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -455,6 +462,13 @@
                             android:textColor="#8B5CF6"
                             android:textSize="14sp"
                             android:textStyle="bold" />
+
+                        <LinearLayout
+                            android:id="@+id/llCounterSessions"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:layout_marginTop="6dp" />
                     </LinearLayout>
 
                     <LinearLayout
@@ -481,6 +495,13 @@
                             android:textColor="#34C77B"
                             android:textSize="14sp"
                             android:textStyle="bold" />
+
+                        <LinearLayout
+                            android:id="@+id/llFinalSessions"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:layout_marginTop="6dp" />
                     </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
@@ -578,6 +599,20 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="20dp"
                 android:orientation="vertical">
+
+                <!-- Entry Point 2: Open Trade Chat -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnOpenTradeChat"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:text="💬 Open Trade Chat"
+                    android:visibility="gone"
+                    android:textAllCaps="false"
+                    android:textColor="@color/brand_cream"
+                    android:textStyle="bold"
+                    app:backgroundTint="@color/brand_navy"
+                    app:cornerRadius="14dp"
+                    android:layout_marginBottom="12dp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnAcceptTrade"

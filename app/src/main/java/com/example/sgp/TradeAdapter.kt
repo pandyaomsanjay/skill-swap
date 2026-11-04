@@ -38,6 +38,7 @@ class TradeAdapter(
         val tvSkills: TextView = v.findViewById(R.id.tvSkills)
         val tvStatus: TextView = v.findViewById(R.id.tvStatus)
         val tvSchedule: TextView? = v.findViewById(R.id.tvSchedule)
+        val btnOpenTradeChat: View? = v.findViewById(R.id.btnOpenTradeChat)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
@@ -104,6 +105,21 @@ class TradeAdapter(
         holder.tvSchedule?.text = t.effectiveSchedule.takeIf { it > 0L }
             ?.let { "🗓 ${fmt.format(Date(it))}" } ?: "🗓 Not scheduled"
         holder.tvSchedule?.setTextColor(textSecondary)
+
+        // ═══ Trade Chat Access (Entry point 1) ═══
+        val isChatAvailable = t.statusEnum in listOf(
+            TradeStatus.ACCEPTED,
+            TradeStatus.SCHEDULE_FINALIZED,
+            TradeStatus.COMPLETED
+        )
+        if (isChatAvailable) {
+            holder.btnOpenTradeChat?.visibility = View.VISIBLE
+            holder.btnOpenTradeChat?.setOnClickListener {
+                TradeChatActivity.start(holder.itemView.context, t.id)
+            }
+        } else {
+            holder.btnOpenTradeChat?.visibility = View.GONE
+        }
 
         holder.itemView.setOnClickListener { onClick(t) }
     }

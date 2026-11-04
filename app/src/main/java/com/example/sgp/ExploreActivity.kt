@@ -527,7 +527,9 @@ class ExploreActivity : BaseActivity() {
                     try {
                         doc.toObject(Skill::class.java)?.let {
                             it.id = doc.id
-                            allSkills.add(it)
+                            if (it.isActive && !it.isDeleted) {
+                                allSkills.add(it)
+                            }
                         }
                     } catch (e: Exception) {
                         Log.e("ExploreActivity", "Skipping malformed skill doc: ${doc.id}", e)
