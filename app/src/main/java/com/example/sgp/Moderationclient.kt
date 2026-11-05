@@ -142,12 +142,19 @@ object ModerationClient {
         null
     }
 
-    suspend fun sendMessage(conversationId: String, messageId: String, text: String, clientTimestamp: Long): SendOutcome {
+    suspend fun sendMessage(
+        conversationId: String,
+        messageId: String,
+        text: String,
+        clientTimestamp: Long,
+        chatType: String = "chat"
+    ): SendOutcome {
         val payload = JSONObject()
             .put("conversationId", conversationId)
             .put("messageId", messageId)
             .put("text", text)
             .put("clientTimestamp", clientTimestamp)
+            .put("chatType", chatType)
         var attempt = 0
         while (true) {
             try {

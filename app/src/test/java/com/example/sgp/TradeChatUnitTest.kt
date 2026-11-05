@@ -208,27 +208,85 @@ class TradeChatUnitTest {
     }
 
     @Test
-    fun testEditingAndDeletingMessagesIsStrictlyForbidden() {
+    fun testFileSizeFormatting() {
+        assertEquals("0 B", TradeChatMessage.formatFileSize(0))
+        assertEquals("500 B", TradeChatMessage.formatFileSize(500))
+        assertEquals("2 KB", TradeChatMessage.formatFileSize(2048))
+        assertEquals("15.5 MB", TradeChatMessage.formatFileSize((15.5 * 1024 * 1024).toLong()))
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // PART 2 — delete tests
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    fun testEditingMessagesIsStillForbidden() {
+        // Editing message content is still not allowed. Only the
+        // "Delete for everyone" rewrite (deleted=true + cleared fields) is
+        // permitted by the security rules, and that happens directly in
+        // TradeChatActivity, not via the manager.
         try {
             TradeChatManager.editMessageForbidden()
             fail("Editing messages must throw UnsupportedOperationException")
         } catch (e: UnsupportedOperationException) {
             assertEquals("Editing trade chat messages is not permitted", e.message)
         }
-
-        try {
-            TradeChatManager.deleteMessageForbidden()
-            fail("Deleting messages must throw UnsupportedOperationException")
-        } catch (e: UnsupportedOperationException) {
-            assertEquals("Deleting trade chat messages is not permitted", e.message)
-        }
     }
 
     @Test
-    fun testFileSizeFormatting() {
-        assertEquals("0 B", TradeChatMessage.formatFileSize(0))
-        assertEquals("500 B", TradeChatMessage.formatFileSize(500))
-        assertEquals("2 KB", TradeChatMessage.formatFileSize(2048))
-        assertEquals("15.5 MB", TradeChatMessage.formatFileSize((15.5 * 1024 * 1024).toLong()))
+    fun testNewMessagesDefaultToNotDeleted() {
+        val message = TradeChatMessage(
+            id = "m1",
+            tradeId = "t1",
+            senderId = "alice@example.com",
+            senderName = "Alice",
+            text = "Hello",
+            timestamp = System.currentTimeMillis()
+        )
+        assertFalse("New messages must not be marked as deleted", message.deleted)
+        assertTrue("New messages must have an empty deletedFor list", message.deletedFor.isEmpty())
+    }
+
+    @Test
+    fun testDeletedForFilterHidesOnlyForRequestingUser() {
+        // Mirrors the filter in TradeChatActivity.listenToTradeAndMessages:
+        //   if (!msg.deletedFor.contains(currentUserEmail)) messages.add(msg)
+        val alice = "alice@example.com"
+        val bob = "bob@example.com"
+
+        val visibleToAlice = TradeChatMessage(id = "m1", tradeId = "t1", senderId = bob, text = "Hi")
+        val hiddenFromAlice = TradeChatMessage(
+            id = "m2", tradeId = "t1", senderId = bob, text = "Hey",
+            deletedFor = listOf(alice)
+        )
+        val hiddenFromAliceAndBob = TradeChatMessage(
+            id = "m3", tradeId = "t1", senderId = bob, text = "Yo",
+            deletedFor = listOf(alice, bob)
+        )
+        val all = listOf(visibleToAlice, hiddenFromAlice, hiddenFromAliceAndBob)
+
+        val aliceVisible = all.filter { !it.deletedFor.contains(alice) }
+        val bobVisible = all.filter { !it.deletedFor.contains(bob) }
+        val eveVisible = all.filter { !it.deletedFor.contains("eve@example.com") }
+
+        assertEquals(listOf("m1"), aliceVisible.map { it.id })
+        assertEquals(listOf("m1", "m2"), bobVisible.map { it.id })
+        assertEquals(3, eveVisible.size) // unrelated user sees all
+    }
+
+    @Test
+    fun testDeleteForEveryoneOneHourWindow() {
+        // Mirrors the check in TradeChatActivity.showMessageOptionsDialog:
+        //   withinWindow = now - message.timestamp <= 1h
+        val window = 60 * 60 * 1000L
+        val now = System.currentTimeMillis()
+
+        val fresh = TradeChatMessage(timestamp = now - 30 * 60 * 1000L)
+        val borderline = TradeChatMessage(timestamp = now - window)
+        val stale = TradeChatMessage(timestamp = now - window - 1L)
+
+        assertTrue("30 min old must be within window", now - fresh.timestamp <= window)
+        assertTrue("Exactly 1h old must be within window", now - borderline.timestamp <= window)
+        assertFalse("1h + 1ms old must be outside window", now - stale.timestamp <= window)
     }
 }

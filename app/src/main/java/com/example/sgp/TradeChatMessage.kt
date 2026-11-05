@@ -29,7 +29,11 @@ data class TradeChatMessage(
 
     // Link metadata (LINK, or parsed meeting link)
     val linkUrl: String? = null,
-    val linkPlatform: String? = null       // "Google Meet", "Microsoft Teams", "Zoom", "Link"
+    val linkPlatform: String? = null,      // "Google Meet", "Microsoft Teams", "Zoom", "Link"
+
+    // Delete state (Part 2)
+    var deleted: Boolean = false,
+    var deletedFor: List<String> = emptyList()
 ) : Parcelable {
 
     companion object {

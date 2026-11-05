@@ -2,13 +2,13 @@ package com.example.sgp
 
 import android.content.Context
 import android.content.Intent
-import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
@@ -17,12 +17,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+
 class TradeChatAdapter(
     private val messages: List<TradeChatMessage>,
     private val currentUserEmail: String,
     var isDarkMode: Boolean = false,
     private val onDownloadAttachment: (TradeChatMessage) -> Unit,
-    private val onPlayVideo: (TradeChatMessage) -> Unit
+    private val onPlayVideo: (TradeChatMessage) -> Unit,
+    private val onMessageLongClick: (TradeChatMessage) -> Unit = {}
 ) : RecyclerView.Adapter<TradeChatAdapter.MessageVH>() {
 
     private val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
@@ -68,6 +70,7 @@ class TradeChatAdapter(
             holder.layoutSystemMessage.visibility = View.VISIBLE
             holder.layoutUserMessage.visibility = View.GONE
             holder.tvSystemMessage.text = msg.text
+            holder.itemView.setOnLongClickListener(null)
             return
         }
 
@@ -104,6 +107,21 @@ class TradeChatAdapter(
             holder.tvTimestamp.setTextColor(if (isDarkMode) Color.parseColor("#8FA6B8") else Color.parseColor("#78909C"))
         }
 
+        // Long-press to open delete options
+        val longClick = View.OnLongClickListener {
+            if (!msg.deleted) {
+                it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onMessageLongClick(msg)
+            }
+            true
+        }
+        holder.itemView.setOnLongClickListener(longClick)
+        holder.cardBubble.setOnLongClickListener(longClick)
+        holder.cardLinkAttachment.setOnLongClickListener(longClick)
+        holder.cardDocumentAttachment.setOnLongClickListener(longClick)
+        holder.cardVideoAttachment.setOnLongClickListener(longClick)
+        holder.tvMessageText.setTypeface(null, Typeface.NORMAL)
+
         // Text display
         if (msg.text.isNotBlank()) {
             holder.tvMessageText.visibility = View.VISIBLE
@@ -115,6 +133,17 @@ class TradeChatAdapter(
         // Timestamp
         val timeMillis = if (msg.timestamp > 0L) msg.timestamp else msg.serverTimestamp?.time ?: System.currentTimeMillis()
         holder.tvTimestamp.text = timeFormat.format(Date(timeMillis))
+
+        // Deleted message placeholder
+        if (msg.deleted) {
+            holder.tvMessageText.visibility = View.VISIBLE
+            holder.tvMessageText.text = "This message was deleted"
+            holder.tvMessageText.setTypeface(null, Typeface.ITALIC)
+            holder.cardLinkAttachment.visibility = View.GONE
+            holder.cardDocumentAttachment.visibility = View.GONE
+            holder.cardVideoAttachment.visibility = View.GONE
+            return
+        }
 
         // ── Link attachment ──
         if (!msg.linkUrl.isNullOrBlank()) {

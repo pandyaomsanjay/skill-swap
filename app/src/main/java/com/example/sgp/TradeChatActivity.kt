@@ -30,6 +30,15 @@ import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.InputType
+import android.view.Gravity
+import android.view.WindowManager
+import android.os.Handler
+import android.os.Looper
+import android.text.InputFilter
+import com.google.firebase.firestore.FieldValue
 
 class TradeChatActivity : BaseActivity() {
 
@@ -74,6 +83,14 @@ class TradeChatActivity : BaseActivity() {
     private lateinit var btnSendCard: MaterialCardView
 
     private var isDarkMode = false
+    private var moderationState = ModerationState()
+    private var restrictionNoticeShown = false
+    private var permanentNoticeShown = false
+    private val tickHandler = Handler(Looper.getMainLooper())
+    private val tickRunnable = Runnable { updateRestrictionUi() }
+    private var defaultHint: CharSequence? = null
+
+    private val MAX_MESSAGE_LENGTH = 2000
 
     // Launchers
     private val docPickerLauncher = registerForActivityResult(
@@ -94,7 +111,7 @@ class TradeChatActivity : BaseActivity() {
 
         currentUserEmail = FirebaseAuth.getInstance().currentUser?.email
             ?: sharedPreferences.getString("user_email", "")
-            ?: ""
+                    ?: ""
 
         currentUserName = sharedPreferences.getString("user_name", currentUserEmail) ?: currentUserEmail
 
@@ -111,6 +128,16 @@ class TradeChatActivity : BaseActivity() {
         applyTheme()
 
         listenToTradeAndMessages()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        refreshModerationStatus()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        tickHandler.removeCallbacks(tickRunnable)
     }
 
     private fun bindViews() {
@@ -130,6 +157,8 @@ class TradeChatActivity : BaseActivity() {
         btnAttachFile = findViewById(R.id.btnAttachFile)
         etTradeMessage = findViewById(R.id.etTradeMessage)
         btnSendCard = findViewById(R.id.btnSendCard)
+
+        defaultHint = etTradeMessage.hint
     }
 
     private fun setupRecyclerView() {
@@ -138,7 +167,8 @@ class TradeChatActivity : BaseActivity() {
             currentUserEmail = currentUserEmail,
             isDarkMode = isDarkMode,
             onDownloadAttachment = { msg -> downloadAttachment(msg) },
-            onPlayVideo = { msg -> playVideo(msg) }
+            onPlayVideo = { msg -> playVideo(msg) },
+            onMessageLongClick = { msg -> showMessageOptionsDialog(msg) }
         )
         val layoutManager = LinearLayoutManager(this).apply {
             stackFromEnd = true
@@ -210,7 +240,7 @@ class TradeChatActivity : BaseActivity() {
                 snap?.documents?.forEach { doc ->
                     doc.toObject(TradeChatMessage::class.java)?.let {
                         it.id = doc.id
-                        messages.add(it)
+                        if (!it.deletedFor.contains(currentUserEmail)) messages.add(it)
                     }
                 }
                 adapter.notifyDataSetChanged()
@@ -251,37 +281,444 @@ class TradeChatActivity : BaseActivity() {
     }
 
     private fun sendTextMessage(text: String) {
+        if (text.length > MAX_MESSAGE_LENGTH) {
+            Toast.makeText(this, "Message is too long.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // UX shortcut only. The server re-checks on every message.
+        if (moderationState.isBlockedAt(ModerationClient.now())) {
+            showRestrictionDialog(moderationState)
+            return
+        }
+
+        val messageId = db.collection("trades").document(tradeId)
+            .collection("messages").document().id
+        val clientTimestamp = System.currentTimeMillis()
+
         etTradeMessage.setText("")
         lifecycleScope.launch {
-            val result = TradeChatManager.sendMessage(
-                tradeId = tradeId,
-                senderEmail = currentUserEmail,
-                senderName = currentUserName,
-                text = text
+            val outcome = ModerationClient.sendMessage(
+                tradeId, messageId, text, clientTimestamp, chatType = "trade"
             )
-            if (result.isFailure) {
+            handleOutcome(text, outcome)
+        }
+    }
+
+    private fun handleOutcome(text: String, outcome: SendOutcome) {
+        when (outcome) {
+            is SendOutcome.Sent -> { /* the messages listener shows it */ }
+            is SendOutcome.Rejected -> {
+                moderationState = moderationState.copy(
+                    warningCount = outcome.warningCount,
+                    stageWarnings = outcome.stageWarnings,
+                    banLevel = outcome.banLevel,
+                    isPermanent = outcome.isPermanent,
+                    blockedUntilMillis = outcome.blockedUntilMillis ?: moderationState.blockedUntilMillis
+                )
+                updateRestrictionUi()
+                showViolationDialog(outcome, text)
+            }
+            is SendOutcome.Blocked -> {
+                restoreDraft(text)
+                moderationState = ModerationState(
+                    warningCount = outcome.warningCount,
+                    stageWarnings = outcome.stageWarnings,
+                    banLevel = outcome.banLevel,
+                    isPermanent = outcome.isPermanent,
+                    blockedUntilMillis = outcome.blockedUntilMillis,
+                    blockStartedMillis = outcome.blockStartedMillis,
+                    blockReason = outcome.reason
+                )
+                updateRestrictionUi()
+                showRestrictionDialog(moderationState)
+            }
+            is SendOutcome.Failed -> {
+                restoreDraft(text)
+                Toast.makeText(this, outcome.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun restoreDraft(text: String) {
+        if (etTradeMessage.text.isNullOrEmpty()) {
+            etTradeMessage.setText(text)
+            etTradeMessage.setSelection(text.length)
+        }
+    }
+
+    private fun setInputEnabled(enabled: Boolean, hintOverride: String? = null) {
+        etTradeMessage.isEnabled = enabled
+        btnSendCard.isEnabled = enabled
+        btnAttachFile.isEnabled = enabled
+        val a = if (enabled) 1f else 0.5f
+        btnSendCard.alpha = a
+        btnAttachFile.alpha = a
+        etTradeMessage.hint = hintOverride ?: defaultHint
+    }
+
+    private fun refreshModerationStatus() {
+        lifecycleScope.launch {
+            val state = ModerationClient.fetchStatus() ?: return@launch
+            moderationState = state
+            updateRestrictionUi()
+
+            if (state.isPermanent || state.banLevel >= 3) {
+                if (!permanentNoticeShown) {
+                    permanentNoticeShown = true
+                    showRestrictionDialog(state)
+                }
+            } else if (!restrictionNoticeShown && state.isBlockedAt(ModerationClient.now())) {
+                restrictionNoticeShown = true
+                showRestrictionDialog(state)
+            }
+        }
+    }
+
+    private fun updateRestrictionUi() {
+        tickHandler.removeCallbacks(tickRunnable)
+        val now = ModerationClient.now()
+        val until = moderationState.blockedUntilMillis
+
+        if (moderationState.isPermanent || moderationState.banLevel >= 3) {
+            setInputEnabled(false, "Permanently banned from chat")
+            return
+        }
+        if (until != null && until > now) {
+            setInputEnabled(false, "Restricted · ${ModerationMessages.formatRemaining(until - now)} left")
+            tickHandler.postDelayed(tickRunnable, 1000)
+        } else {
+            setInputEnabled(true)
+        }
+    }
+
+    private fun showInfoDialog(
+        title: String,
+        body: String,
+        secondaryLabel: String? = null,
+        onSecondary: (() -> Unit)? = null
+    ) {
+        val root = dialogCard()
+        root.addView(titleText(title))
+        root.addView(bodyText(body).apply { layoutParams = matchWrap(bottom = dp(18)) })
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        root.addView(pillButton("OK", primaryBtnBg(), Color.WHITE).apply {
+            setOnClickListener { dialog.dismiss() }
+            layoutParams = matchWrap(bottom = dp(8))
+        })
+        if (secondaryLabel != null && onSecondary != null) {
+            root.addView(pillButton(secondaryLabel, secondaryBtnBg(), secondaryBtnText()).apply {
+                setOnClickListener { dialog.dismiss(); onSecondary() }
+            })
+        }
+        dialog.show()
+    }
+
+    private fun showFormDialog(
+        title: String, description: String, hint: String,
+        confirmLabel: String, onConfirm: (String) -> Unit
+    ) {
+        val root = dialogCard()
+        root.addView(titleText(title))
+        root.addView(bodyText(description).apply {
+            textSize = 13f
+            layoutParams = matchWrap(bottom = dp(12))
+        })
+        val input = EditText(this).apply {
+            this.hint = hint
+            setTextColor(textPrimary())
+            setHintTextColor(textSecondary())
+            filters = arrayOf(InputFilter.LengthFilter(500))
+            minLines = 2
+            maxLines = 4
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(inputBoxBg())
+                setStroke(dp(1), inputStroke())
+            }
+            layoutParams = matchWrap(bottom = dp(16))
+        }
+        root.addView(input)
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(
+            pillButton("Cancel", secondaryBtnBg(), secondaryBtnText()).apply {
+                setOnClickListener { dialog.dismiss() }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        row.addView(
+            pillButton(confirmLabel, primaryBtnBg(), Color.WHITE).apply {
+                setOnClickListener {
+                    dialog.dismiss()
+                    onConfirm(input.text?.toString()?.trim().orEmpty())
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        root.addView(row)
+        dialog.show()
+    }
+
+    private fun showViolationDialog(outcome: SendOutcome.Rejected, rejectedText: String) {
+        val now = ModerationClient.now()
+        val stage = (outcome.banLevel + 1).coerceIn(1, 3)
+        val reason = "Detected: ${ModerationMessages.categoryLabel(outcome.category)}. " +
+                "This is an automatic check, so it can be wrong. You can appeal."
+        showInfoDialog(
+            title = ModerationMessages.warningTitle(outcome.stageWarnings, stage),
+            body = ModerationMessages.warningBody(
+                outcome.stageWarnings, stage, outcome.banLevel,
+                outcome.isPermanent, outcome.blockedUntilMillis, now
+            ) + "\n\n" + reason,
+            secondaryLabel = if (outcome.eventId.isNotEmpty()) "Appeal this decision" else null,
+            onSecondary = { showAppealDialog(outcome.eventId, rejectedText) }
+        )
+    }
+
+    private fun showAppealDialog(eventId: String, rejectedText: String) {
+        showFormDialog(
+            title = "Appeal this decision",
+            description = "A reviewer will see your note and the message you tried to send. " +
+                    "If we got it wrong, the warning will be removed.",
+            hint = "Why does this message follow the guidelines? (optional)",
+            confirmLabel = "Submit appeal"
+        ) { note ->
+            lifecycleScope.launch {
+                val ok = ModerationClient.appeal(eventId, note, rejectedText)
                 Toast.makeText(
                     this@TradeChatActivity,
-                    "Failed to send: ${result.exceptionOrNull()?.message}",
-                    Toast.LENGTH_SHORT
+                    if (ok) "Appeal submitted. Thank you." else "Couldn't submit the appeal. Please try again later.",
+                    Toast.LENGTH_LONG
                 ).show()
             }
         }
     }
 
+    private fun showRestrictionDialog(state: ModerationState) {
+        if (state.isPermanent || state.banLevel >= 3) {
+            showInfoDialog("Permanently banned from chat", ModerationMessages.PERMANENT_BAN_BODY)
+            return
+        }
+        val until = state.blockedUntilMillis ?: return
+        val fmt = java.text.SimpleDateFormat("d MMM yyyy, h:mm a", java.util.Locale.getDefault())
+        val started = state.blockStartedMillis?.let { "Started: ${fmt.format(java.util.Date(it))}\n" } ?: ""
+        val reason = ModerationMessages.cleanBanReason(state.blockReason)?.let { "Reason: $it\n" } ?: ""
+        val remaining = ModerationMessages.formatRemaining(until - ModerationClient.now())
+        showInfoDialog(
+            title = "Chat sending restricted",
+            body = ModerationMessages.BLOCKED_BODY + "\n\n" + reason + started +
+                    "Ends: ${fmt.format(java.util.Date(until))}\nTime left: $remaining\n\n" +
+                    "You can still read your conversations."
+        )
+    }
+
+    // ---------- Delete message (Part 2) ----------
+    private val DELETE_FOR_EVERYONE_WINDOW_MS = 60 * 60 * 1000L
+
+    private fun dangerBg() = if (isDarkMode) Color.parseColor("#B3261E") else Color.parseColor("#DC2626")
+    private fun dangerText() = if (isDarkMode) Color.parseColor("#FF6961") else Color.parseColor("#C0392B")
+
+    private fun showMessageOptionsDialog(message: TradeChatMessage) {
+        if (message.deleted) return
+        val isMine = message.senderId.equals(currentUserEmail, ignoreCase = true)
+        val withinWindow = System.currentTimeMillis() - message.timestamp <= DELETE_FOR_EVERYONE_WINDOW_MS
+
+        val root = dialogCard()
+        root.addView(titleText("Message options").apply { layoutParams = matchWrap(bottom = dp(16)) })
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        root.addView(pillButton("Delete for me", secondaryBtnBg(), secondaryBtnText()).apply {
+            setOnClickListener { dialog.dismiss(); deleteForMe(message) }
+            layoutParams = matchWrap(bottom = dp(8))
+        })
+        if (isMine && withinWindow) {
+            root.addView(pillButton("Delete for everyone", secondaryBtnBg(), dangerText()).apply {
+                setOnClickListener { dialog.dismiss(); confirmDeleteForEveryone(message) }
+                layoutParams = matchWrap(bottom = dp(8))
+            })
+        }
+        root.addView(pillButton("Cancel", Color.TRANSPARENT, textSecondary()).apply {
+            setOnClickListener { dialog.dismiss() }
+        })
+        dialog.show()
+    }
+
+    private fun confirmDeleteForEveryone(message: TradeChatMessage) {
+        showConfirmDialog(
+            emoji = "⚠️",
+            title = "Delete for everyone?",
+            message = "This message will be deleted for everyone in this trade chat.",
+            confirmLabel = "Delete"
+        ) { deleteForEveryone(message) }
+    }
+
+    private fun messageRef(message: TradeChatMessage) =
+        db.collection("trades").document(tradeId).collection("messages").document(message.id)
+
+    private fun deleteForMe(message: TradeChatMessage) {
+        messageRef(message)
+            .update("deletedFor", FieldValue.arrayUnion(currentUserEmail))
+            .addOnFailureListener { e ->
+                Toast.makeText(this, "Failed to delete: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    private fun deleteForEveryone(message: TradeChatMessage) {
+        messageRef(message)
+            .update(
+                mapOf(
+                    "deleted" to true,
+                    "text" to "This message was deleted",
+                    "fileUrl" to null,
+                    "fileName" to null,
+                    "fileSize" to 0L,
+                    "mimeType" to null,
+                    "storagePath" to null,
+                    "linkUrl" to null,
+                    "linkPlatform" to null
+                )
+            )
+            .addOnFailureListener { e ->
+                Toast.makeText(this, "Failed to delete: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    // ---------- Dialog theme helpers (same palette as ChatActivity) ----------
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun dialogBg() = if (isDarkMode) Color.parseColor("#16232E") else Color.WHITE
+    private fun textPrimary() = if (isDarkMode) Color.parseColor("#F5F7F8") else Color.parseColor("#1B3C53")
+    private fun textSecondary() = if (isDarkMode) Color.parseColor("#8FA6B8") else Color.parseColor("#456882")
+    private fun secondaryBtnBg() = if (isDarkMode) Color.parseColor("#2A3B48") else Color.parseColor("#EAF1F5")
+    private fun secondaryBtnText() = if (isDarkMode) Color.parseColor("#F5F7F8") else Color.parseColor("#456882")
+    private fun primaryBtnBg() = if (isDarkMode) Color.parseColor("#24405A") else Color.parseColor("#1B3C53")
+    private fun inputStroke() = if (isDarkMode) Color.parseColor("#2A3B48") else Color.parseColor("#D2C1B6")
+    private fun inputBoxBg() = if (isDarkMode) Color.parseColor("#0F1B24") else Color.parseColor("#EAF1F5")
+
+    private fun matchWrap(top: Int = 0, bottom: Int = 0) = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT
+    ).apply { topMargin = top; bottomMargin = bottom }
+
+    private fun dialogCard() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(22), dp(20), dp(20))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(20).toFloat()
+            setColor(dialogBg())
+        }
+    }
+
+    private fun pillButton(label: String, bg: Int, fg: Int) = TextView(this).apply {
+        text = label
+        setTextColor(fg)
+        textSize = 14f
+        setTypeface(typeface, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(24).toFloat()
+            setColor(bg)
+        }
+        isClickable = true
+        isFocusable = true
+    }
+
+    private fun titleText(t: String) = TextView(this).apply {
+        text = t
+        setTextColor(textPrimary())
+        textSize = 17f
+        setTypeface(typeface, Typeface.BOLD)
+        layoutParams = matchWrap(bottom = dp(8))
+    }
+
+    private fun bodyText(t: String) = TextView(this).apply {
+        text = t
+        setTextColor(textSecondary())
+        textSize = 14f
+        layoutParams = matchWrap(bottom = dp(16))
+    }
+
+    /** Reusable themed confirm dialog: [Cancel] [Continue] */
+    private fun showConfirmDialog(
+        emoji: String,
+        title: String,
+        message: String,
+        confirmLabel: String,
+        onConfirm: () -> Unit
+    ) {
+        val root = dialogCard()
+        root.addView(TextView(this).apply {
+            text = emoji
+            textSize = 30f
+            gravity = Gravity.CENTER
+            layoutParams = matchWrap(bottom = dp(8))
+        })
+        root.addView(titleText(title).apply { gravity = Gravity.CENTER })
+        root.addView(bodyText(message).apply {
+            gravity = Gravity.CENTER
+            layoutParams = matchWrap(top = dp(4), bottom = dp(18))
+        })
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(
+            pillButton("Cancel", secondaryBtnBg(), secondaryBtnText()).apply {
+                setOnClickListener { dialog.dismiss() }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        row.addView(
+            pillButton(confirmLabel, primaryBtnBg(), Color.WHITE).apply {
+                setOnClickListener {
+                    dialog.dismiss()
+                    onConfirm()
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        root.addView(row)
+        dialog.show()
+    }
+
     private fun showAttachmentBottomSheet() {
         val dialog = BottomSheetDialog(this)
-        val sheetView = LayoutInflater.from(this).inflate(R.layout.bottom_sheet_trade_chat_attach, null, false)
+        val sheetView = LayoutInflater.from(this)
+            .inflate(R.layout.bottom_sheet_trade_chat_attach, null, false)
+        sheetView.setBackgroundColor(dialogBg()) // dark-mode friendly sheet
         dialog.setContentView(sheetView)
+
+        val partner = tvChatPartnerName.text
 
         sheetView.findViewById<View>(R.id.rowShareDocument)?.setOnClickListener {
             dialog.dismiss()
-            docPickerLauncher.launch("*/*")
+            showConfirmDialog(
+                emoji = "📄",
+                title = "Share a document?",
+                message = "You'll choose a file from your device and it will be sent to $partner in this trade chat.",
+                confirmLabel = "Choose file"
+            ) { docPickerLauncher.launch("*/*") }
         }
 
         sheetView.findViewById<View>(R.id.rowShareVideo)?.setOnClickListener {
             dialog.dismiss()
-            videoPickerLauncher.launch("video/*")
+            showConfirmDialog(
+                emoji = "🎥",
+                title = "Share a video?",
+                message = "You'll choose a video (up to 100 MB) from your device and it will be uploaded and shared with $partner.",
+                confirmLabel = "Choose video"
+            ) { videoPickerLauncher.launch("video/*") }
         }
 
         sheetView.findViewById<View>(R.id.rowShareMeetingLink)?.setOnClickListener {
@@ -293,22 +730,57 @@ class TradeChatActivity : BaseActivity() {
     }
 
     private fun showMeetingLinkPrompt() {
-        val input = TextInputEditText(this).apply {
+        val root = dialogCard()
+        root.addView(titleText("Share Meeting Link"))
+        root.addView(bodyText("Paste your video meeting link below to share with your trade partner.").apply {
+            textSize = 13f
+            layoutParams = matchWrap(bottom = dp(12))
+        })
+
+        val input = EditText(this).apply {
             hint = "Paste Google Meet, Zoom, or Teams link"
+            setTextColor(textPrimary())
+            setHintTextColor(textSecondary())
             textSize = 14f
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Share Meeting Link")
-            .setMessage("Paste your video meeting link below to share with your trade partner.")
-            .setView(input)
-            .setPositiveButton("Share") { _, _ ->
-                val link = input.text?.toString()?.trim().orEmpty()
-                if (link.isNotBlank()) {
-                    sendTextMessage(link)
-                }
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            maxLines = 3
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(inputBoxBg())
+                setStroke(dp(1), inputStroke())
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            layoutParams = matchWrap(bottom = dp(18))
+        }
+        root.addView(input)
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(
+            pillButton("Cancel", secondaryBtnBg(), secondaryBtnText()).apply {
+                setOnClickListener { dialog.dismiss() }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        row.addView(
+            pillButton("Share", primaryBtnBg(), Color.WHITE).apply {
+                setOnClickListener {
+                    val link = input.text?.toString()?.trim().orEmpty()
+                    if (link.isBlank()) {
+                        input.error = "Please paste a link"
+                    } else {
+                        dialog.dismiss()
+                        sendTextMessage(link)
+                    }
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        root.addView(row)
+        dialog.show()
     }
 
     private fun handleFileSelected(uri: Uri, isVideo: Boolean) {

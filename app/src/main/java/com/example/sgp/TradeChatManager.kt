@@ -14,6 +14,12 @@ import java.util.UUID
  * Authoritative manager and permission enforcement engine for trade chat.
  * Governs message creation, authoritative chat expiry calculation, attachment handling,
  * and read-only enforcement.
+ *
+ * Message deletion ("Delete for me" / "Delete for everyone") is handled by
+ * TradeChatActivity directly on the Firestore document so the security rules
+ * (see firestore.rules → trades/{tradeId}/messages) can scope each operation
+ * to the correct participant. This manager deliberately does not expose a
+ * delete API.
  */
 object TradeChatManager {
 
@@ -123,7 +129,12 @@ object TradeChatManager {
 
     /**
      * Sends a message to a trade chat after evaluating authoritative permissions.
-     * Editing and deleting existing messages are strictly prohibited.
+     *
+     * Message content is immutable after it is created. Deletion
+     * ("Delete for me" / "Delete for everyone") is performed by TradeChatActivity
+     * directly on the Firestore document, so the security rules can scope each
+     * operation to the correct participant. See firestore.rules →
+     * trades/{tradeId}/messages/{messageId}.
      */
     suspend fun sendMessage(
         tradeId: String,
@@ -269,16 +280,12 @@ object TradeChatManager {
     }
 
     /**
-     * Editing existing messages is strictly disallowed by security rules.
+     * Arbitrary content edits are disallowed by security rules. The only permitted
+     * update to an existing message is the "Delete for everyone" flow, which clears
+     * the attachment fields and replaces the text with "This message was deleted".
+     * That flow is performed by TradeChatActivity directly (see deleteForEveryone).
      */
     fun editMessageForbidden(): Nothing {
         throw UnsupportedOperationException("Editing trade chat messages is not permitted")
-    }
-
-    /**
-     * Deleting existing messages is strictly disallowed by security rules.
-     */
-    fun deleteMessageForbidden(): Nothing {
-        throw UnsupportedOperationException("Deleting trade chat messages is not permitted")
     }
 }
