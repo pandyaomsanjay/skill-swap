@@ -26,6 +26,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.firestore
 import com.onesignal.OneSignal
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 class Login : BaseActivity() {
 
@@ -218,9 +219,51 @@ class Login : BaseActivity() {
 
     private fun loginUser(email: String, password: String) {
         showLoading(true)
-        Log.d(TAG, "loginUser: calling AuthRepository.loginWithPassword for '$email'")
+        Log.d(TAG, "loginUser: verifying Firestore profile first for '$email'")
 
         lifecycleScope.launch {
+            // ═══ FIX ═══
+            // 1. Verify the account actually exists in Firestore BEFORE we touch
+            //    Supabase or the Firebase Auth mirror. Without this, any random
+            //    email/password pair would flow into createFirebaseUserForSupabase()
+            //    → loadUserAndNavigateByEmail() → createFirestoreProfileForUser()
+            //    and the app would silently "sign up" the user with 100 credits.
+            val existingProfile = try {
+                db.collection("users")
+                    .whereEqualTo("email", email)
+                    .limit(1)
+                    .get()
+                    .await()
+                    .documents
+                    .firstOrNull()
+            } catch (e: Exception) {
+                showLoading(false)
+                Log.e(TAG, "Pre-login Firestore lookup failed", e)
+                showError("Error checking account: ${e.message}")
+                return@launch
+            }
+
+            if (existingProfile == null) {
+                showLoading(false)
+                hideLockTimer()
+                Log.e(TAG, "No Firestore profile for '$email' — rejecting login")
+                Snackbar.make(
+                    findViewById(android.R.id.content),
+                    "No account found for this email. Please create an account.",
+                    Snackbar.LENGTH_LONG
+                ).show()
+                Toast.makeText(
+                    this@Login,
+                    "Redirecting to sign up…",
+                    Toast.LENGTH_SHORT
+                ).show()
+                startActivity(Intent(this@Login, Createaccount::class.java).apply {
+                    putExtra("email", email)
+                })
+                return@launch
+            }
+
+            // 2. Profile confirmed — verify credentials with Supabase.
             val result = AuthRepository.loginWithPassword(email, password)
 
             if (result.success) {
@@ -345,20 +388,50 @@ class Login : BaseActivity() {
                         saveUserDataAndNavigate(userData)
                     } else {
                         Log.e(TAG, "Failed to parse user data")
+                        auth.signOut()
+                        try { googleSignInClient.signOut() } catch (_: Exception) {}
                         showError("Failed to parse user data")
                     }
                 } else {
-                    Log.d(TAG, "Creating Firestore profile for email=$email")
-                    createFirestoreProfileForUser(email, firebaseUid)
+                    // ═══ FIX ═══
+                    // Defense-in-depth: even though loginUser() pre-checked
+                    // Firestore, this catches the Google sign-in path for
+                    // unregistered emails and any race where the profile was
+                    // removed between the two queries. Previously this branch
+                    // auto-created a profile with 100 credits, which is what
+                    // let arbitrary emails become "logged in" without going
+                    // through Createaccount.
+                    Log.e(TAG, "No Firestore profile for email=$email — rejecting (login requires existing account)")
+                    auth.signOut()
+                    try { googleSignInClient.signOut() } catch (_: Exception) {}
+
+                    Snackbar.make(
+                        findViewById(android.R.id.content),
+                        "No account found for this email. Please create an account.",
+                        Snackbar.LENGTH_LONG
+                    ).show()
+
+                    startActivity(Intent(this@Login, Createaccount::class.java).apply {
+                        putExtra("email", email)
+                    })
+                    finish()
                 }
             }
             .addOnFailureListener { e ->
                 showLoading(false)
                 Log.e(TAG, "Firestore lookup failed: ${e.message}", e)
+                auth.signOut()
                 showError("Error fetching user data: ${e.message}")
             }
     }
 
+    /**
+     * Kept for backwards-compat. Not called from the login flow anymore —
+     * creating a `users/{uid}` document is now exclusively the job of the
+     * sign-up screen (Createaccount). Auto-creating profiles during login is
+     * what allowed brand-new emails to log in without registering.
+     */
+    @Suppress("unused")
     private fun createFirestoreProfileForUser(email: String, firebaseUid: String? = null) {
         val userDocId = firebaseUid ?: email.replace(".", "_").replace("@", "_at_")
 
