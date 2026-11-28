@@ -22,7 +22,7 @@ class MyApp : Application() {
     override fun onCreate() {
         super.onCreate()
 
-        // NEW: initialize the context holder so TradeManager can cancel
+        // Initialize the context holder so TradeManager can cancel
         // meeting reminders without needing a Context parameter threaded
         // through every call-site.
         AppContext.init(this)
@@ -38,25 +38,54 @@ class MyApp : Application() {
         OneSignal.Debug.logLevel = LogLevel.VERBOSE
         OneSignal.initWithContext(this, "68ee31c3-5a74-48c8-bf07-7751b4306618")
 
-        // Tap handler: opens the appeals screen when the user taps an appeal push.
+        // Tap handler: opens the right screen depending on the push type.
         OneSignal.Notifications.addClickListener(object : INotificationClickListener {
             override fun onClick(event: INotificationClickEvent) {
                 val data = event.notification.additionalData ?: return
-                val type = data.optString("type")
-                if (type == "appeal_approved" || type == "appeal_rejected") {
-                    startActivity(
-                        Intent(applicationContext, UserAppealsActivity::class.java)
+                val ctx = applicationContext
+                val tradeId = data.optString("trade_id")
+                val intent = when (data.optString("type")) {
+                    "appeal_approved", "appeal_rejected" ->
+                        Intent(ctx, UserAppealsActivity::class.java)
                             .putExtra("appealId", data.optString("appeal_id"))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    )
-                }
+
+                    "chat_message" ->
+                        Intent(ctx, ChatActivity::class.java)
+                            .putExtra("otherUserEmail", data.optString("other_email"))
+                            .putExtra("otherUserName", data.optString("other_name"))
+                            .putExtra("skillId", data.optString("skill_id").takeIf { it.isNotBlank() })
+                            .putExtra("skillTitle", data.optString("skill_title").takeIf { it.isNotBlank() })
+
+                    "trade_message", "trade_meeting_link", "trade_file",
+                    "trade_chat_closing", "trade_chat_closed" ->
+                        if (tradeId.isNotBlank()) {
+                            Intent(ctx, TradeChatActivity::class.java)
+                                .putExtra(TradeChatActivity.EXTRA_TRADE_ID, tradeId)
+                        } else null
+
+                    else ->
+                        if (tradeId.isNotBlank()) {
+                            Intent(ctx, TradeDetailActivity::class.java)
+                                .putExtra("tradeId", tradeId)
+                        } else null
+                } ?: return
+
+                startActivity(
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                )
             }
         })
 
-        // Foreground notification display listener
+        // Foreground notification display listener:
+        // hide the push if the user is already looking at that chat.
         OneSignal.Notifications.addForegroundLifecycleListener(object : INotificationLifecycleListener {
             override fun onWillDisplay(event: INotificationWillDisplayEvent) {
-                event.notification.display()
+                val key = event.notification.additionalData?.optString("chat_key").orEmpty()
+                if (key.isNotEmpty() && key == ActiveChat.key) {
+                    event.preventDefault()
+                } else {
+                    event.notification.display()
+                }
             }
         })
     }

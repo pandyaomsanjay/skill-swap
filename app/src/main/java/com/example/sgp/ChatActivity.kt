@@ -36,22 +36,13 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.MetadataChanges
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.android.Android
-import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
-import io.ktor.client.request.post
-import io.ktor.client.request.setBody
-import io.ktor.http.ContentType
-import io.ktor.http.contentType
-import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.launch
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import android.content.Intent
+
 sealed class ChatListItem {
     data class DateHeader(val label: String) : ChatListItem()
     data class MessageItem(val message: ChatMessage) : ChatListItem()
@@ -64,8 +55,6 @@ class ChatActivity : BaseActivity() {
 
     companion object {
         private const val TAG = "ChatActivity"
-        private const val NOTIFY_FUNCTION_URL =
-            "https://ghrxltlstncjcizyyqfo.supabase.co/functions/v1/send-chat-notification"
         private const val DELETE_FOR_EVERYONE_WINDOW_MS = 60 * 60 * 1000L // 1 hour
         private const val MAX_MESSAGE_LENGTH = 2000 // keep in sync with policy.maxMessageLength
     }
@@ -137,23 +126,6 @@ class ChatActivity : BaseActivity() {
     private val dialogDangerDark = Color.parseColor("#B3261E")
     private val dialogDangerTextLight = Color.parseColor("#C0392B")
     private val dialogDangerTextDark = Color.parseColor("#FF6961")
-
-    private val httpClient by lazy {
-        HttpClient(Android) {
-            install(ContentNegotiation) {
-                json(Json { ignoreUnknownKeys = true })
-            }
-        }
-    }
-
-    @Serializable
-    private data class ChatNotificationRequest(
-        val senderId: String,
-        val senderName: String,
-        val receiverId: String,
-        val text: String,
-        val conversationId: String
-    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -249,6 +221,7 @@ class ChatActivity : BaseActivity() {
 
     override fun onStart() {
         super.onStart()
+        ActiveChat.key = conversationId // NEW
         listenForMessages()
         refreshModerationStatus()
         loadConversationKey()
@@ -267,6 +240,7 @@ class ChatActivity : BaseActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (ActiveChat.key == conversationId) ActiveChat.key = null // NEW
         messagesListener?.remove()
         messagesListener = null
         tickHandler.removeCallbacks(tickRunnable)
@@ -274,7 +248,7 @@ class ChatActivity : BaseActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        httpClient.close()
+        // NEW: httpClient.close() removed
     }
 
     override fun onCreateOptionsMenu(menu: android.view.Menu): Boolean {
@@ -767,9 +741,7 @@ class ChatActivity : BaseActivity() {
 
     private fun handleOutcome(messageId: String, text: String, outcome: SendOutcome) {
         when (outcome) {
-            is SendOutcome.Sent -> {
-                if (!outcome.duplicate) sendPushNotification()
-            }
+            is SendOutcome.Sent -> { } // NEW: the server (chat-gateway) sends the push now
             is SendOutcome.Rejected -> {
                 dropPending(messageId)
                 moderationState = moderationState.copy(
@@ -819,31 +791,7 @@ class ChatActivity : BaseActivity() {
         }
     }
 
-    /**
-     * Push body deliberately generic: message plaintext must not leave the app for third parties.
-     * If you ever want a preview, do it on the SERVER.
-     */
-    private fun sendPushNotification() {
-        lifecycleScope.launch {
-            try {
-                val response = httpClient.post(NOTIFY_FUNCTION_URL) {
-                    contentType(ContentType.Application.Json)
-                    setBody(
-                        ChatNotificationRequest(
-                            senderId = myEmail,
-                            senderName = myDisplayName,
-                            receiverId = otherEmail,
-                            text = "Sent you a message",
-                            conversationId = conversationId
-                        )
-                    )
-                }
-                Log.d(TAG, "Push notification response: ${response.status}")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to send push notification: ${e.javaClass.simpleName}")
-            }
-        }
-    }
+    // NEW: sendPushNotification() removed. The server sends the push now.
 
     // ---------------- Ordering & Date Grouping ----------------
 

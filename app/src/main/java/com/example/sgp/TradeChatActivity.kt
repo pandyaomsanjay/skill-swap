@@ -134,11 +134,13 @@ class TradeChatActivity : BaseActivity() {
 
     override fun onStart() {
         super.onStart()
+        ActiveChat.key = "trade:$tradeId"
         refreshModerationStatus()
     }
 
     override fun onStop() {
         super.onStop()
+        if (ActiveChat.key == "trade:$tradeId") ActiveChat.key = null
         tickHandler.removeCallbacks(tickRunnable)
     }
 

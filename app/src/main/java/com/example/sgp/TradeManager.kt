@@ -141,6 +141,8 @@ object TradeManager {
 
         docRef.set(payload).await()
 
+        pushTradeEvent(docRef.id, "created") // NEW
+
         sendTradeNotification(
             userId = trade.receiverId,
             title = "New Skill Trade Request",
@@ -233,6 +235,8 @@ object TradeManager {
         }.await()
 
         initTradeChat(tradeId, requesterEmail, currentUserEmail)
+
+        pushTradeEvent(tradeId, "accepted") // NEW
 
         sendTradeNotification(
             userId = requesterEmail,
@@ -340,6 +344,8 @@ object TradeManager {
 
             tx.update(ref, updates)
         }.await()
+
+        pushTradeEvent(tradeId, "counter") // NEW
 
         sendTradeNotification(
             userId = counterpartEmail,
@@ -461,6 +467,8 @@ object TradeManager {
         }.await()
 
         initTradeChat(tradeId, currentUserEmail, receiverEmail)
+
+        pushTradeEvent(tradeId, "accepted") // NEW
 
         sendTradeNotification(
             userId = receiverEmail,
@@ -699,6 +707,15 @@ object TradeManager {
         }
 
         if (notifyCounterpart) {
+            // NEW: server push for the status change
+            val ev = when (newStatus) {
+                TradeStatus.REJECTED -> "rejected"
+                TradeStatus.CANCELLED -> "cancelled"
+                TradeStatus.COMPLETED -> "completed"
+                else -> null
+            }
+            if (ev != null) pushTradeEvent(tradeId, ev)
+
             val title = when (newStatus) {
                 TradeStatus.REJECTED -> "Trade Cancelled"
                 TradeStatus.CANCELLED -> "Trade Cancelled"
@@ -911,6 +928,13 @@ object TradeManager {
     // ═════════════════════════════════════════════════════════════
     // NOTIFICATIONS
     // ═════════════════════════════════════════════════════════════
+
+    // NEW: asks the server to send the push for a trade event
+    private suspend fun pushTradeEvent(tradeId: String, event: String) {
+        runCatching {
+            ChatGateway.call("trade-event/notify", JSONObject().put("tradeId", tradeId).put("event", event))
+        }
+    }
 
     private fun sendTradeNotification(
         userId: String,
