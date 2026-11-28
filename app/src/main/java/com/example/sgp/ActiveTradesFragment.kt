@@ -42,14 +42,12 @@ class ActiveTradesFragment : Fragment() {
         emptyState = v.findViewById(R.id.emptyState)
         recyclerView.layoutManager = LinearLayoutManager(requireContext())
 
-        // Extract dark mode state passed from MyTradesActivity
         val isDarkMode = arguments?.getBoolean("isDarkMode") ?: false
 
         val email = requireContext()
             .getSharedPreferences("SkillSwapPrefs", Context.MODE_PRIVATE)
             .getString("user_email", "").orEmpty()
 
-        // Pass isDarkMode to the adapter
         adapter = TradeAdapter(tradeList, email, isDarkMode) { trade ->
             TradeDetailActivity.start(requireContext(), trade.id)
         }
@@ -60,7 +58,6 @@ class ActiveTradesFragment : Fragment() {
             return v
         }
 
-        // ── Merge both sides into one map (dedupes by tradeId) ──
         val merged = mutableMapOf<String, Trade>()
 
         fun render() {

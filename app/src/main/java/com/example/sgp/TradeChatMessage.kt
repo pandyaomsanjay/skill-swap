@@ -1,6 +1,7 @@
 package com.example.sgp
 
 import android.os.Parcelable
+import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.ServerTimestamp
 import kotlinx.parcelize.Parcelize
 import java.util.Date
@@ -26,6 +27,7 @@ data class TradeChatMessage(
     val fileSize: Long = 0L,
     val mimeType: String? = null,
     val storagePath: String? = null,
+    val storageBucket: String? = null,     // "trade-files" for new files; null for legacy
 
     // Link metadata (LINK, or parsed meeting link)
     val linkUrl: String? = null,
@@ -35,6 +37,9 @@ data class TradeChatMessage(
     var deleted: Boolean = false,
     var deletedFor: List<String> = emptyList()
 ) : Parcelable {
+
+    @get:Exclude
+    val hasFile: Boolean get() = !storagePath.isNullOrBlank() || !fileUrl.isNullOrBlank()
 
     companion object {
         const val TYPE_TEXT = "TEXT"

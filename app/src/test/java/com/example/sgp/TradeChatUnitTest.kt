@@ -219,19 +219,7 @@ class TradeChatUnitTest {
     // PART 2 — delete tests
     // ═══════════════════════════════════════════════════════════
 
-    @Test
-    fun testEditingMessagesIsStillForbidden() {
-        // Editing message content is still not allowed. Only the
-        // "Delete for everyone" rewrite (deleted=true + cleared fields) is
-        // permitted by the security rules, and that happens directly in
-        // TradeChatActivity, not via the manager.
-        try {
-            TradeChatManager.editMessageForbidden()
-            fail("Editing messages must throw UnsupportedOperationException")
-        } catch (e: UnsupportedOperationException) {
-            assertEquals("Editing trade chat messages is not permitted", e.message)
-        }
-    }
+
 
     @Test
     fun testNewMessagesDefaultToNotDeleted() {

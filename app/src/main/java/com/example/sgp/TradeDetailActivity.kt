@@ -36,6 +36,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 /**
  * Full detail + action surface for one trade.
@@ -52,12 +53,17 @@ import java.util.Locale
  *   • Counter dialog supports either points or material (plus optional
  *     schedule change), all via TradeManager.counterTrade()
  *
- * FIXES (this version):
+ * FIXES:
  *   • Material picker is a class-level ActivityResultLauncher (registered
  *     during construction), not registered inside a click handler.
  *   • "Complete" button is hidden for the receiver on POINTS trades — only
  *     the requester can complete a points trade (the transaction moves
  *     credits and Firestore rules forbid the receiver from doing that).
+ *
+ * PHASE 3 (this version):
+ *   • Session actions card: reschedule / cancel session / end session early
+ *   • Pending requests card: accept / reject / counter / withdraw
+ *   • Cancel on ACCEPTED / SCHEDULE_FINALIZED trades becomes a mutual-approval request
  */
 class TradeDetailActivity : BaseActivity() {
 
@@ -85,6 +91,8 @@ class TradeDetailActivity : BaseActivity() {
     // STATE
     // ─────────────────────────────────────────────────────────────
     private lateinit var listener: ListenerRegistration
+    private var requestsListener: ListenerRegistration? = null
+    private var pendingRequests: List<PendingRequest> = emptyList()
     private var tradeId: String = ""
     private var currentTrade: Trade? = null
     private var myEmail: String = ""
@@ -113,6 +121,12 @@ class TradeDetailActivity : BaseActivity() {
     private lateinit var cardMessageCard: MaterialCardView
     private lateinit var dividerResources: View
     private lateinit var tvSwapArrow: TextView
+
+    // Phase 3 cards
+    private lateinit var cardSessionActions: MaterialCardView
+    private lateinit var llSessionActions: LinearLayout
+    private lateinit var cardPendingRequests: MaterialCardView
+    private lateinit var llPendingRequests: LinearLayout
 
     // Section labels
     private lateinit var tvLabelOffer: TextView
@@ -241,6 +255,18 @@ class TradeDetailActivity : BaseActivity() {
                 ).show()
             }
         )
+
+        requestsListener = TradeManager.listenToTradeRequests(
+            tradeId = tradeId,
+            onUpdate = { list ->
+                pendingRequests = list
+                renderPendingRequests()
+                renderSessionActions(currentTrade)
+            },
+            onError = { e ->
+                android.util.Log.e("TradeDetailActivity", "Requests listener failed", e)
+            }
+        )
     }
 
     override fun onResume() {
@@ -273,6 +299,11 @@ class TradeDetailActivity : BaseActivity() {
         cardMessageCard = findViewById(R.id.cardMessage)
         dividerResources = findViewById(R.id.dividerResources)
         tvSwapArrow = findViewById(R.id.tvSwapArrow)
+
+        cardSessionActions = findViewById(R.id.cardSessionActions)
+        llSessionActions = findViewById(R.id.llSessionActions)
+        cardPendingRequests = findViewById(R.id.cardPendingRequests)
+        llPendingRequests = findViewById(R.id.llPendingRequests)
 
         tvLabelOffer = findViewById(R.id.tvLabelOffer)
         tvLabelReceive = findViewById(R.id.tvLabelReceive)
@@ -352,11 +383,17 @@ class TradeDetailActivity : BaseActivity() {
 
         listOf(
             cardParticipants, cardResources, cardOriginalOffer,
-            cardCounterOffer, cardScheduleCard, cardMessageCard
+            cardCounterOffer, cardScheduleCard, cardMessageCard,
+            cardSessionActions, cardPendingRequests
         ).forEach {
             it.setCardBackgroundColor(cardBg)
             it.strokeColor = cardStroke
         }
+
+        // Phase 3 card texts
+        findViewById<TextView>(R.id.tvSessionActionsTitle).setTextColor(textPrimary)
+        findViewById<TextView>(R.id.tvSessionActionsHint).setTextColor(textSecondary)
+        findViewById<TextView>(R.id.tvPendingRequestsTitle).setTextColor(textPrimary)
 
         // Final agreement keeps its green tint in light mode, softened for dark
         if (isDark) {
@@ -409,6 +446,10 @@ class TradeDetailActivity : BaseActivity() {
         insetsController.isAppearanceLightNavigationBars = !isDark
         window.statusBarColor = headerBg
         window.navigationBarColor = screenBg
+
+        // Re-render dynamic Phase 3 cards so they pick up the new theme
+        renderSessionActions(currentTrade)
+        renderPendingRequests()
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -568,6 +609,10 @@ class TradeDetailActivity : BaseActivity() {
 
         // Actions
         applyActionVisibility(trade)
+
+        // Phase 3
+        renderSessionActions(trade)
+        renderPendingRequests()
     }
 
     private fun renderSessionCard(
@@ -951,14 +996,25 @@ class TradeDetailActivity : BaseActivity() {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // CANCEL
+    // CANCEL  (immediate before acceptance, mutual-approval after)
     // ═════════════════════════════════════════════════════════════
 
     private fun confirmCancel() {
         val trade = currentTrade ?: return
+        val isMutual = trade.statusEnum in listOf(
+            TradeStatus.ACCEPTED, TradeStatus.SCHEDULE_FINALIZED
+        )
 
         val root = dialogCard()
-        root.addView(dialogTitle("Cancel trade?"))
+        root.addView(dialogTitle(if (isMutual) "Request trade cancel?" else "Cancel trade?"))
+        if (isMutual) {
+            root.addView(TextView(this).apply {
+                text = "The other person must approve. Until they do, this trade and its chat stay active."
+                setTextColor(currentTextSecondary())
+                textSize = 13f
+                setPadding(0, dp(6), 0, dp(8))
+            })
+        }
 
         val input = dialogInputField("Reason (optional)")
         root.addView(input)
@@ -971,7 +1027,11 @@ class TradeDetailActivity : BaseActivity() {
         val btnKeep = pillButton("Keep", currentSecondaryBtnBg(), currentTextPrimary()).apply {
             setOnClickListener { dialog.dismiss() }
         }
-        val btnCancelTrade = pillButton("Cancel trade", destructive, Color.WHITE).apply {
+        val btnCancelTrade = pillButton(
+            if (isMutual) "Send request" else "Cancel trade",
+            destructive,
+            Color.WHITE
+        ).apply {
             setOnClickListener {
                 dialog.dismiss()
                 performCancel(trade, input.text?.toString().orEmpty())
@@ -993,9 +1053,24 @@ class TradeDetailActivity : BaseActivity() {
             val result = TradeManager.cancelTrade(trade.id, myEmail, reason)
             setActionsEnabled(true)
             result.fold(
-                onSuccess = {
-                    TradeManager.cancelReminders(applicationContext, trade.id)
-                    Toast.makeText(this@TradeDetailActivity, "Trade cancelled", Toast.LENGTH_SHORT).show()
+                onSuccess = { outcome ->
+                    when (outcome) {
+                        is TradeManager.CancelResult.CancelledImmediately -> {
+                            TradeManager.cancelReminders(applicationContext, trade.id)
+                            Toast.makeText(
+                                this@TradeDetailActivity,
+                                "Trade cancelled",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        is TradeManager.CancelResult.RequestSent -> {
+                            Toast.makeText(
+                                this@TradeDetailActivity,
+                                "Cancel request sent — waiting for approval",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 },
                 onFailure = { e ->
                     Toast.makeText(
@@ -1412,7 +1487,7 @@ class TradeDetailActivity : BaseActivity() {
                                 if (idx >= 0) {
                                     counterSessionList[idx] = orig.copy(isModifiedInCounter = false)
                                     counterSessionList.sortBy { it.startMillis }
-                                    renderCounterDialogSessions?.invoke()
+                                    renderCounterDialogSessions.invoke()
                                 }
                             }
                         }
@@ -1432,7 +1507,7 @@ class TradeDetailActivity : BaseActivity() {
                             Toast.makeText(this@TradeDetailActivity, "A trade must have at least one session", Toast.LENGTH_SHORT).show()
                         } else {
                             counterSessionList.remove(session)
-                            renderCounterDialogSessions?.invoke()
+                            renderCounterDialogSessions.invoke()
                         }
                     }
                 }
@@ -1667,6 +1742,330 @@ class TradeDetailActivity : BaseActivity() {
     }
 
     // ═════════════════════════════════════════════════════════════
+    // SESSION ACTIONS  (Phase 3)
+    // ═════════════════════════════════════════════════════════════
+
+    private fun renderSessionActions(trade: Trade?) {
+        if (trade == null) {
+            cardSessionActions.visibility = View.GONE
+            return
+        }
+        val canAct = trade.statusEnum in listOf(
+            TradeStatus.ACCEPTED, TradeStatus.SCHEDULE_FINALIZED
+        )
+        val live = trade.finalizedSessions.filter { it.isLive && it.startMillis > 0L }
+        if (!canAct || live.isEmpty()) {
+            cardSessionActions.visibility = View.GONE
+            return
+        }
+        cardSessionActions.visibility = View.VISIBLE
+        llSessionActions.removeAllViews()
+        val now = System.currentTimeMillis()
+
+        for ((index, s) in live.withIndex()) {
+            val sCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(if (isDarkModeEnabled) Color.parseColor("#1E2C38") else Color.parseColor("#F4F8FA"))
+                    setStroke(dp(1), if (isDarkModeEnabled) darkCardStroke else lightCardStroke)
+                }
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            sCard.addView(TextView(this).apply {
+                text = "Session ${index + 1} • ${s.formattedFullDate}"
+                setTextColor(currentTextPrimary()); textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            sCard.addView(TextView(this).apply {
+                text = "${s.formattedTimeRange} (${s.durationMinutes} min)"
+                setTextColor(currentTextSecondary()); textSize = 12f
+                setPadding(0, dp(3), 0, dp(6))
+            })
+
+            val hasPendingForSession = pendingRequests.any { it.sessionId == s.id }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+            row.addView(MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                text = "Reschedule"; isAllCaps = false; textSize = 12f
+                setTextColor(primaryBlue)
+                isEnabled = !hasPendingForSession
+                setOnClickListener { openRescheduleDialog(s) }
+            })
+            row.addView(MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                text = "Cancel session"; isAllCaps = false; textSize = 12f
+                setTextColor(destructive)
+                isEnabled = !hasPendingForSession
+                setOnClickListener { confirmSessionCancel(s) }
+            })
+            val withinSession = now in s.startMillis..s.effectiveEndMillis
+            if (withinSession) {
+                row.addView(MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                    text = "End session now"; isAllCaps = false; textSize = 12f
+                    setTextColor(counterPurple)
+                    isEnabled = !hasPendingForSession
+                    setOnClickListener { confirmEarlyEnd(s) }
+                })
+            }
+            sCard.addView(row)
+            llSessionActions.addView(sCard)
+        }
+    }
+
+    /** Shared Date → Time → Duration flow used by reschedule and counter. */
+    private fun pickDateTimeAndDuration(
+        initialMillis: Long,
+        initialDurationMinutes: Int,
+        onPicked: (startMillis: Long, durationMinutes: Int) -> Unit
+    ) {
+        val cal = Calendar.getInstance().apply { timeInMillis = initialMillis }
+        DatePickerDialog(this, { _, y, m, d ->
+            val picked = Calendar.getInstance().apply {
+                set(Calendar.YEAR, y); set(Calendar.MONTH, m); set(Calendar.DAY_OF_MONTH, d)
+                set(Calendar.HOUR_OF_DAY, cal.get(Calendar.HOUR_OF_DAY))
+                set(Calendar.MINUTE, cal.get(Calendar.MINUTE))
+                set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+            }
+            TimePickerDialog(this, { _, h, min ->
+                picked.set(Calendar.HOUR_OF_DAY, h); picked.set(Calendar.MINUTE, min)
+                if (picked.timeInMillis <= System.currentTimeMillis()) {
+                    Toast.makeText(this, TradeValidator.ERR_PAST_TIME, Toast.LENGTH_SHORT).show()
+                    return@TimePickerDialog
+                }
+                val durations = intArrayOf(30, 45, 60, 90, 120)
+                val labels = durations.map { "$it min" }.toTypedArray()
+                val sel = durations.indexOf(initialDurationMinutes).let { if (it >= 0) it else 2 }
+                AlertDialog.Builder(this)
+                    .setTitle("Duration")
+                    .setSingleChoiceItems(labels, sel) { dDlg, which ->
+                        dDlg.dismiss()
+                        onPicked(picked.timeInMillis, durations[which])
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), false).show()
+        }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH))
+            .apply { datePicker.minDate = System.currentTimeMillis() - 1000 }
+            .show()
+    }
+
+    private fun openRescheduleDialog(session: TradeSession) {
+        pickDateTimeAndDuration(session.startMillis, session.durationMinutes) { start, dur ->
+            sendRescheduleRequest(session, start, dur)
+        }
+    }
+
+    private fun sendRescheduleRequest(session: TradeSession, newStart: Long, newDur: Int) {
+        lifecycleScope.launch {
+            TradeManager.createTradeRequest(
+                tradeId = tradeId,
+                currentUserEmail = myEmail,
+                type = "reschedule",
+                sessionId = session.id,
+                newStart = newStart,
+                newDuration = newDur
+            ).fold(
+                onSuccess = { Toast.makeText(this@TradeDetailActivity, "Reschedule request sent", Toast.LENGTH_SHORT).show() },
+                onFailure = { Toast.makeText(this@TradeDetailActivity, TradeValidator.mapException(it), Toast.LENGTH_LONG).show() }
+            )
+        }
+    }
+
+    private fun confirmSessionCancel(session: TradeSession) {
+        showCustomConfirmDialog(
+            title = "Cancel this session?",
+            message = "The other person must approve. The rest of the trade is unaffected.",
+            positiveText = "Send request",
+            isDestructive = true,
+            onConfirm = {
+                lifecycleScope.launch {
+                    TradeManager.createTradeRequest(
+                        tradeId = tradeId,
+                        currentUserEmail = myEmail,
+                        type = "session_cancel",
+                        sessionId = session.id
+                    ).fold(
+                        onSuccess = { Toast.makeText(this@TradeDetailActivity, "Session-cancel request sent", Toast.LENGTH_SHORT).show() },
+                        onFailure = { Toast.makeText(this@TradeDetailActivity, TradeValidator.mapException(it), Toast.LENGTH_LONG).show() }
+                    )
+                }
+            }
+        )
+    }
+
+    private fun confirmEarlyEnd(session: TradeSession) {
+        showCustomConfirmDialog(
+            title = "End this session now?",
+            message = "The other person must approve. The chat stays open for 1 hour after they accept.",
+            positiveText = "End session",
+            isDestructive = false,
+            onConfirm = {
+                lifecycleScope.launch {
+                    TradeManager.createTradeRequest(
+                        tradeId = tradeId,
+                        currentUserEmail = myEmail,
+                        type = "early_end",
+                        sessionId = session.id
+                    ).fold(
+                        onSuccess = { Toast.makeText(this@TradeDetailActivity, "Early-end request sent", Toast.LENGTH_SHORT).show() },
+                        onFailure = { Toast.makeText(this@TradeDetailActivity, TradeValidator.mapException(it), Toast.LENGTH_LONG).show() }
+                    )
+                }
+            }
+        )
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // PENDING REQUESTS  (Phase 3)
+    // ═════════════════════════════════════════════════════════════
+
+    private fun renderPendingRequests() {
+        if (pendingRequests.isEmpty()) {
+            cardPendingRequests.visibility = View.GONE
+            return
+        }
+        cardPendingRequests.visibility = View.VISIBLE
+        llPendingRequests.removeAllViews()
+
+        for (r in pendingRequests) {
+            val isMine = r.proposerId.equals(myEmail, ignoreCase = true)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(if (isDarkModeEnabled) Color.parseColor("#1E2C38") else Color.parseColor("#F4F8FA"))
+                    setStroke(dp(1), if (isDarkModeEnabled) darkCardStroke else lightCardStroke)
+                }
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            val title = when (r.type) {
+                "reschedule" -> "Reschedule session"
+                "session_cancel" -> "Cancel session"
+                "trade_cancel" -> "Cancel trade"
+                "early_end" -> "End session early"
+                else -> "Request"
+            }
+            card.addView(TextView(this).apply {
+                text = title
+                setTextColor(currentTextPrimary()); textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            val detail = when (r.type) {
+                "reschedule" -> {
+                    val fmt = SimpleDateFormat("d MMM, h:mm a", Locale.getDefault())
+                    "From ${fmt.format(Date(r.fromStart))} → ${fmt.format(Date(r.newStart))} (${r.newDuration} min)"
+                }
+                "session_cancel" -> "Waiting for approval"
+                "trade_cancel" -> "Waiting for approval" + (if (r.reason.isNotBlank()) ": ${r.reason}" else "")
+                "early_end" -> "Ending now, waiting for approval"
+                else -> "Waiting for approval"
+            }
+            card.addView(TextView(this).apply {
+                text = detail
+                setTextColor(currentTextSecondary()); textSize = 12f
+                setPadding(0, dp(3), 0, dp(6))
+            })
+
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            if (isMine) {
+                row.addView(MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                    text = "Withdraw"; isAllCaps = false; textSize = 12f
+                    setTextColor(destructive)
+                    setOnClickListener { withdrawRequest(r) }
+                })
+            } else {
+                row.addView(MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                    text = "Accept"; isAllCaps = false; textSize = 12f
+                    setTextColor(acceptGreen)
+                    setOnClickListener { respondRequest(r, "accept") }
+                })
+                row.addView(MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                    text = "Reject"; isAllCaps = false; textSize = 12f
+                    setTextColor(destructive)
+                    setOnClickListener { respondRequest(r, "reject") }
+                })
+                if (r.isReschedule) {
+                    row.addView(MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+                        text = "Counter"; isAllCaps = false; textSize = 12f
+                        setTextColor(counterPurple)
+                        setOnClickListener { openCounterForRequest(r) }
+                    })
+                }
+            }
+            card.addView(row)
+            llPendingRequests.addView(card)
+        }
+    }
+
+    private fun respondRequest(r: PendingRequest, action: String) {
+        lifecycleScope.launch {
+            TradeManager.respondTradeRequest(
+                tradeId = tradeId,
+                requestId = r.id,
+                action = action
+            ).fold(
+                onSuccess = {
+                    val msg = when (action) {
+                        "accept" -> "Request accepted"
+                        "reject" -> "Request rejected"
+                        else -> "Response sent"
+                    }
+                    Toast.makeText(this@TradeDetailActivity, msg, Toast.LENGTH_SHORT).show()
+                    if (action == "accept") {
+                        if (r.type == "trade_cancel") {
+                            TradeManager.cancelReminders(applicationContext, tradeId)
+                        } else {
+                            // A session may have moved / been cancelled — refresh reminders
+                            TradeManager.scheduleRemindersAfterFinalize(applicationContext, tradeId)
+                        }
+                    }
+                },
+                onFailure = {
+                    Toast.makeText(this@TradeDetailActivity, TradeValidator.mapException(it), Toast.LENGTH_LONG).show()
+                }
+            )
+        }
+    }
+
+    private fun openCounterForRequest(r: PendingRequest) {
+        val initialStart = if (r.newStart > 0) r.newStart else r.fromStart
+        val initialDur = if (r.newDuration > 0) r.newDuration else 60
+        pickDateTimeAndDuration(initialStart, initialDur) { start, dur ->
+            val counterId = "req_" + UUID.randomUUID().toString().replace("-", "").take(20)
+            lifecycleScope.launch {
+                TradeManager.respondTradeRequest(
+                    tradeId = tradeId,
+                    requestId = r.id,
+                    action = "counter",
+                    counterRequestId = counterId,
+                    newStart = start,
+                    newDuration = dur
+                ).fold(
+                    onSuccess = { Toast.makeText(this@TradeDetailActivity, "Counter sent", Toast.LENGTH_SHORT).show() },
+                    onFailure = { Toast.makeText(this@TradeDetailActivity, TradeValidator.mapException(it), Toast.LENGTH_LONG).show() }
+                )
+            }
+        }
+    }
+
+    private fun withdrawRequest(r: PendingRequest) {
+        lifecycleScope.launch {
+            TradeManager.withdrawTradeRequest(tradeId, r.id).fold(
+                onSuccess = { Toast.makeText(this@TradeDetailActivity, "Request withdrawn", Toast.LENGTH_SHORT).show() },
+                onFailure = { Toast.makeText(this@TradeDetailActivity, TradeValidator.mapException(it), Toast.LENGTH_LONG).show() }
+            )
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════
     // HELPERS
     // ═════════════════════════════════════════════════════════════
 
@@ -1683,6 +2082,8 @@ class TradeDetailActivity : BaseActivity() {
         super.onDestroy()
         pendingCounterMaterialCallback = null
         if (::listener.isInitialized) listener.remove()
+        requestsListener?.remove()
+        requestsListener = null
     }
 
     companion object {

@@ -2,37 +2,23 @@ package com.example.sgp
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import com.google.firebase.firestore.FirebaseFirestore
 import io.github.jan.supabase.storage.storage
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import java.util.UUID
+import org.json.JSONObject
 
 /**
- * Authoritative manager and permission enforcement engine for trade chat.
- * Governs message creation, authoritative chat expiry calculation, attachment handling,
- * and read-only enforcement.
- *
- * Message deletion ("Delete for me" / "Delete for everyone") is handled by
- * TradeChatActivity directly on the Firestore document so the security rules
- * (see firestore.rules → trades/{tradeId}/messages) can scope each operation
- * to the correct participant. This manager deliberately does not expose a
- * delete API.
+ * Client helper for trade chat. The gateway is the only writer of messages and files.
+ * evaluateChatAccess is for UI state only; the server re-checks everything.
  */
 object TradeChatManager {
 
-    private const val TAG = "TradeChatManager"
-    const val STORAGE_BUCKET = "media"
-
-    /** 24-hour grace period after the final session concludes before chat moves to read-only. */
-    const val CHAT_GRACE_PERIOD_MS = 24 * 60 * 60 * 1000L
-
-    const val MAX_DOC_SIZE_BYTES = 25L * 1024 * 1024       // 25 MB
-    const val MAX_VIDEO_SIZE_BYTES = 100L * 1024 * 1024     // 100 MB
-
-    private val db: FirebaseFirestore by lazy { FirebaseFirestore.getInstance() }
+    const val STORAGE_BUCKET = "trade-files"
+    const val CHAT_GRACE_PERIOD_MS = 60 * 60 * 1000L          // final session end + 1 hour
+    const val MAX_DOC_SIZE_BYTES = 25L * 1024 * 1024
+    const val MAX_VIDEO_SIZE_BYTES = 50L * 1024 * 1024
+    private val VIDEO_EXT = setOf("mp4", "mov", "mkv", "webm")
 
     sealed class ChatAccess {
         data class Active(val closingDeadlineMillis: Long) : ChatAccess()
@@ -40,252 +26,113 @@ object TradeChatManager {
         data class Denied(val reason: String) : ChatAccess()
     }
 
-    data class FileAttachment(
-        val fileUrl: String,
-        val fileName: String,
-        val fileSize: Long,
-        val mimeType: String,
-        val storagePath: String,
-        val isVideo: Boolean
-    )
-
-    /**
-     * Calculates the authoritative closing deadline for a trade chat.
-     * Derived exclusively from the latest session records in the Trade document.
-     * Never trusts an expiry deadline supplied by the client.
-     */
     fun calculateChatClosingDeadline(trade: Trade): Long {
-        val sessions = when {
-            trade.finalizedSessions.isNotEmpty() -> trade.finalizedSessions
-            trade.sessions.isNotEmpty() -> trade.sessions
-            else -> emptyList()
+        val sessions = if (trade.finalizedSessions.isNotEmpty()) trade.finalizedSessions else trade.sessions
+        if (sessions.isNotEmpty()) {
+            val live = sessions.filter { it.sessionStatus != TradeSessionStatus.CANCELLED }
+            if (live.isEmpty()) return Long.MAX_VALUE            // chat stays open
+            return live.maxOf { it.effectiveEndMillis } + CHAT_GRACE_PERIOD_MS
         }
-
-        val latestSessionEnd = if (sessions.isNotEmpty()) {
-            sessions.maxOfOrNull { it.effectiveEndMillis } ?: 0L
-        } else {
-            val sched = if (trade.finalizedSchedule > 0L) trade.finalizedSchedule else trade.proposedSchedule
-            if (sched > 0L) sched + (60 * 60 * 1000L) else 0L
+        val sched = if (trade.finalizedSchedule > 0L) trade.finalizedSchedule else trade.proposedSchedule
+        if (sched > 0L) return sched + 60 * 60 * 1000L + CHAT_GRACE_PERIOD_MS
+        val base = when {
+            trade.completedAt > 0L -> trade.completedAt
+            trade.respondedAt > 0L -> trade.respondedAt
+            else -> trade.timestamp
         }
-
-        val baseTime = if (latestSessionEnd > 0L) {
-            latestSessionEnd
-        } else if (trade.completedAt > 0L) {
-            trade.completedAt
-        } else if (trade.respondedAt > 0L) {
-            trade.respondedAt
-        } else {
-            trade.timestamp
-        }
-
-        return baseTime + CHAT_GRACE_PERIOD_MS
+        return base + CHAT_GRACE_PERIOD_MS
     }
 
-    /**
-     * Central server-side permission check for accessing or messaging in a trade chat.
-     * Enforces:
-     *  1. Only the two authorized trade participants can access the chat.
-     *  2. Active unexpired trades allow full communication (Active).
-     *  3. Expired or Completed trades allow read-only access (ReadOnly).
-     *  4. Pending, counter-proposed, rejected, or cancelled trades deny access (Denied).
-     */
     fun evaluateChatAccess(
         trade: Trade,
         userEmail: String,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = ModerationClient.now()
     ): ChatAccess {
-        if (userEmail.isBlank()) {
-            return ChatAccess.Denied("Authentication required to access trade chat")
-        }
-
-        val isRequester = trade.requesterId.equals(userEmail, ignoreCase = true)
-        val isReceiver = trade.receiverId.equals(userEmail, ignoreCase = true)
-        if (!isRequester && !isReceiver) {
+        if (userEmail.isBlank()) return ChatAccess.Denied("Authentication required to access trade chat")
+        if (!trade.hasParticipant(userEmail)) {
             return ChatAccess.Denied("Unauthorized: You are not a participant in this trade")
         }
-
         val status = TradeStatus.fromString(trade.status)
         val deadline = calculateChatClosingDeadline(trade)
-
         return when (status) {
-            TradeStatus.ACCEPTED, TradeStatus.SCHEDULE_FINALIZED -> {
-                if (nowMillis <= deadline) {
-                    ChatAccess.Active(deadline)
-                } else {
-                    ChatAccess.ReadOnly("Chat window closed after the final session.", deadline)
-                }
-            }
-            TradeStatus.COMPLETED -> {
-                ChatAccess.ReadOnly("Trade has been completed. Chat is in read-only mode.", deadline)
-            }
-            TradeStatus.PENDING, TradeStatus.COUNTER_PROPOSED -> {
+            TradeStatus.ACCEPTED, TradeStatus.SCHEDULE_FINALIZED, TradeStatus.COMPLETED ->
+                if (nowMillis <= deadline) ChatAccess.Active(deadline)
+                else ChatAccess.ReadOnly(
+                    "This chat closed 1 hour after the final session. You can still read messages and download files.",
+                    deadline
+                )
+            TradeStatus.PENDING, TradeStatus.COUNTER_PROPOSED ->
                 ChatAccess.Denied("Chat is only available after trade is accepted by both participants.")
-            }
-            TradeStatus.REJECTED, TradeStatus.CANCELLED, TradeStatus.EXPIRED -> {
+            TradeStatus.REJECTED, TradeStatus.CANCELLED, TradeStatus.EXPIRED ->
                 ChatAccess.Denied("Chat is not available for ${status.value} trades.")
-            }
         }
     }
 
-    /**
-     * Sends a message to a trade chat after evaluating authoritative permissions.
-     *
-     * Message content is immutable after it is created. Deletion
-     * ("Delete for me" / "Delete for everyone") is performed by TradeChatActivity
-     * directly on the Firestore document, so the security rules can scope each
-     * operation to the correct participant. See firestore.rules →
-     * trades/{tradeId}/messages/{messageId}.
-     */
-    suspend fun sendMessage(
-        tradeId: String,
-        senderEmail: String,
-        senderName: String,
-        text: String,
-        attachment: FileAttachment? = null
-    ): Result<TradeChatMessage> = runCatching {
-        require(tradeId.isNotBlank()) { "Trade ID required" }
-        require(senderEmail.isNotBlank()) { "Sender email required" }
-
-        val tradeDoc = db.collection("trades").document(tradeId).get().await()
-        if (!tradeDoc.exists()) {
-            throw NoSuchElementException("Trade not found")
-        }
-
-        val trade = tradeDoc.toObject(Trade::class.java)?.apply { id = tradeDoc.id }
-            ?: throw IllegalStateException("Failed to parse trade")
-
-        val access = evaluateChatAccess(trade, senderEmail)
-        if (access !is ChatAccess.Active) {
-            val reason = when (access) {
-                is ChatAccess.ReadOnly -> access.reason
-                is ChatAccess.Denied -> access.reason
-                else -> "Chat is closed"
-            }
-            throw IllegalStateException("Cannot send message: $reason")
-        }
-
-        val trimmedText = text.trim()
-        if (trimmedText.isBlank() && attachment == null) {
-            throw IllegalArgumentException("Message text or attachment required")
-        }
-
-        // Determine message type and link detection
-        val (detectedUrl, detectedPlatform) = TradeChatMessage.detectLinkInfo(trimmedText)
-        val messageType = when {
-            attachment?.isVideo == true -> TradeChatMessage.TYPE_VIDEO
-            attachment != null -> TradeChatMessage.TYPE_DOCUMENT
-            detectedUrl != null -> TradeChatMessage.TYPE_LINK
-            else -> TradeChatMessage.TYPE_TEXT
-        }
-
-        val messagesCollection = db.collection("trades").document(tradeId).collection("messages")
-        val messageDoc = messagesCollection.document()
-
-        val chatMessage = TradeChatMessage(
-            id = messageDoc.id,
-            tradeId = tradeId,
-            senderId = senderEmail,
-            senderName = senderName.ifBlank { senderEmail },
-            text = trimmedText,
-            timestamp = System.currentTimeMillis(),
-            messageType = messageType,
-            fileUrl = attachment?.fileUrl,
-            fileName = attachment?.fileName,
-            fileSize = attachment?.fileSize ?: 0L,
-            mimeType = attachment?.mimeType,
-            storagePath = attachment?.storagePath,
-            linkUrl = detectedUrl,
-            linkPlatform = detectedPlatform
-        )
-
-        messageDoc.set(chatMessage).await()
-
-        // Update trade document with chat preview and deadline
-        val preview = when (messageType) {
-            TradeChatMessage.TYPE_DOCUMENT -> "📄 ${attachment?.fileName ?: "Document"}"
-            TradeChatMessage.TYPE_VIDEO -> "🎥 ${attachment?.fileName ?: "Video"}"
-            TradeChatMessage.TYPE_LINK -> "🔗 ${detectedPlatform ?: "Link"}: $trimmedText"
-            else -> trimmedText
-        }
-
-        db.collection("trades").document(tradeId).update(
-            mapOf(
-                "chatClosingDeadline" to access.closingDeadlineMillis,
-                "lastChatMessage" to preview,
-                "lastChatSenderId" to senderEmail,
-                "lastChatTimestamp" to System.currentTimeMillis()
-            )
-        ).await()
-
-        Log.d(TAG, "Sent trade message ${chatMessage.id} in trade $tradeId")
-        chatMessage
-    }
-
-    /**
-     * Uploads an attachment (document or video) for a trade chat.
-     */
-    suspend fun uploadTradeAttachment(
-        tradeId: String,
-        userEmail: String,
-        uri: Uri,
-        originalName: String,
-        mimeType: String,
-        context: Context
-    ): Result<FileAttachment> = withContext(Dispatchers.IO) {
+    /** Upload to the private bucket via a one-time token, then ask the gateway to post the message. */
+    suspend fun sendFile(
+        context: Context, tradeId: String, uri: Uri, fileName: String, declaredSize: Long
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            require(tradeId.isNotBlank()) { "Trade ID required" }
-            require(userEmail.isNotBlank()) { "User email required" }
-
-            val tradeDoc = db.collection("trades").document(tradeId).get().await()
-            val trade = tradeDoc.toObject(Trade::class.java)?.apply { id = tradeDoc.id }
-                ?: throw NoSuchElementException("Trade not found")
-
-            val access = evaluateChatAccess(trade, userEmail)
-            if (access !is ChatAccess.Active) {
-                throw IllegalStateException("Upload forbidden: chat is closed or unauthorized")
+            val ext = fileName.substringAfterLast('.', "").lowercase()
+            val max = if (ext in VIDEO_EXT) MAX_VIDEO_SIZE_BYTES else MAX_DOC_SIZE_BYTES
+            if (declaredSize > max) {
+                throw IllegalArgumentException("File is too large (max ${max / (1024 * 1024)} MB)")
             }
+            val messageId = FirebaseFirestore.getInstance()
+                .collection("trades").document(tradeId).collection("messages").document().id
+
+            val init = ChatGateway.call(
+                "trade-file/upload-url",
+                JSONObject().put("tradeId", tradeId).put("messageId", messageId)
+                    .put("fileName", fileName).put("size", declaredSize)
+            )
+            if (!init.ok || init.json == null) throw IllegalStateException(init.errorText())
+            val path = init.json.getString("path")
+            val token = init.json.getString("token")
 
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: throw IllegalArgumentException("Cannot read selected file")
+            if (bytes.size > max) throw IllegalArgumentException("File is too large")
 
-            val isVideo = mimeType.startsWith("video/") ||
-                    originalName.endsWith(".mp4", ignoreCase = true) ||
-                    originalName.endsWith(".mkv", ignoreCase = true) ||
-                    originalName.endsWith(".mov", ignoreCase = true)
+            SupabaseClient.client.storage.from(STORAGE_BUCKET)
+                .uploadToSignedUrl(path = path, token = token, data = bytes)
 
-            val maxAllowed = if (isVideo) MAX_VIDEO_SIZE_BYTES else MAX_DOC_SIZE_BYTES
-            if (bytes.size > maxAllowed) {
-                val limitLabel = if (isVideo) "100 MB" else "25 MB"
-                throw IllegalArgumentException("File exceeds maximum allowed size ($limitLabel)")
-            }
-
-            val ext = originalName.substringAfterLast('.', "")
-            val safeExt = if (ext.isNotBlank()) ".$ext" else ""
-            val storagePath = "trades/$tradeId/${UUID.randomUUID()}$safeExt"
-
-            val bucket = SupabaseClient.client.storage.from(STORAGE_BUCKET)
-            bucket.upload(path = storagePath, data = bytes) { upsert = true }
-
-            val publicUrl = "https://ghrxltlstncjcizyyqfo.supabase.co/storage/v1/object/public/$STORAGE_BUCKET/$storagePath"
-
-            FileAttachment(
-                fileUrl = publicUrl,
-                fileName = originalName,
-                fileSize = bytes.size.toLong(),
-                mimeType = mimeType,
-                storagePath = storagePath,
-                isVideo = isVideo
+            val done = ChatGateway.call(
+                "trade-file/send",
+                JSONObject().put("tradeId", tradeId).put("messageId", messageId)
+                    .put("fileName", fileName).put("path", path)
             )
+            if (!done.ok) throw IllegalStateException(done.errorText())
         }
     }
 
-    /**
-     * Arbitrary content edits are disallowed by security rules. The only permitted
-     * update to an existing message is the "Delete for everyone" flow, which clears
-     * the attachment fields and replaces the text with "This message was deleted".
-     * That flow is performed by TradeChatActivity directly (see deleteForEveryone).
-     */
-    fun editMessageForbidden(): Nothing {
-        throw UnsupportedOperationException("Editing trade chat messages is not permitted")
-    }
+    /** Fresh signed URL for download (5 min) or video playback (1 h). */
+    suspend fun getFileUrl(tradeId: String, messageId: String, stream: Boolean): Result<String> =
+        runCatching {
+            val r = ChatGateway.call(
+                "trade-file/download-url",
+                JSONObject().put("tradeId", tradeId).put("messageId", messageId).put("stream", stream)
+            )
+            if (!r.ok || r.json == null) throw IllegalStateException(r.errorText())
+            r.json.getString("url")
+        }
+
+    /** mode = "me" or "everyone". Removes the stored file too when deleting for everyone. */
+    suspend fun deleteMessage(tradeId: String, messageId: String, mode: String): Result<Unit> =
+        runCatching {
+            val r = ChatGateway.call(
+                "trade-chat/delete",
+                JSONObject().put("tradeId", tradeId).put("messageId", messageId).put("mode", mode)
+            )
+            if (!r.ok) throw IllegalStateException(r.errorText())
+        }
 }
+
+/** Friendly message from a gateway error response. File-private. */
+private fun GatewayResponse.errorText(): String =
+    json?.optString("message")?.takeIf { it.isNotBlank() } ?: when (httpStatus) {
+        401 -> "Please sign in again."
+        403 -> "You don't have access to this trade chat."
+        412 -> "This chat is closed or not ready."
+        else -> "Something went wrong. Please try again."
+    }

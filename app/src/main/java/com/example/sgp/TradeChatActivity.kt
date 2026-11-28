@@ -38,7 +38,6 @@ import android.view.WindowManager
 import android.os.Handler
 import android.os.Looper
 import android.text.InputFilter
-import com.google.firebase.firestore.FieldValue
 
 class TradeChatActivity : BaseActivity() {
 
@@ -83,11 +82,14 @@ class TradeChatActivity : BaseActivity() {
     private lateinit var btnSendCard: MaterialCardView
 
     private var isDarkMode = false
+    private var isReadOnly = false
     private var moderationState = ModerationState()
     private var restrictionNoticeShown = false
     private var permanentNoticeShown = false
     private val tickHandler = Handler(Looper.getMainLooper())
     private val tickRunnable = Runnable { updateRestrictionUi() }
+    private val expiryHandler = Handler(Looper.getMainLooper())
+    private val expiryRunnable = Runnable { currentTrade?.let { updateTradeChatHeader(it) } }
     private var defaultHint: CharSequence? = null
 
     private val MAX_MESSAGE_LENGTH = 2000
@@ -210,7 +212,6 @@ class TradeChatActivity : BaseActivity() {
     }
 
     private fun listenToTradeAndMessages() {
-        // 1. Listen to trade document
         tradeListener = db.collection("trades").document(tradeId)
             .addSnapshotListener { snap, err ->
                 if (err != null) {
@@ -222,13 +223,11 @@ class TradeChatActivity : BaseActivity() {
                     finish()
                     return@addSnapshotListener
                 }
-
                 val trade = snap.toObject(Trade::class.java)?.apply { id = snap.id } ?: return@addSnapshotListener
                 currentTrade = trade
                 updateTradeChatHeader(trade)
             }
 
-        // 2. Listen to trade messages subcollection
         messagesListener = db.collection("trades").document(tradeId).collection("messages")
             .orderBy("timestamp", Query.Direction.ASCENDING)
             .addSnapshotListener { snap, err ->
@@ -265,6 +264,10 @@ class TradeChatActivity : BaseActivity() {
                 tvChatStatusPill.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#2E7D32"))
                 cardReadOnlyBanner.visibility = View.GONE
                 layoutInputBar.visibility = View.VISIBLE
+                isReadOnly = false
+                scheduleExpiry(access.closingDeadlineMillis)
+                tvTradeSubtitle.text =
+                    "${trade.requestedResourceTitle.ifBlank { "Skill Swap" }} · ${closesText(access.closingDeadlineMillis)}"
             }
             is TradeChatManager.ChatAccess.ReadOnly -> {
                 tvChatStatusPill.text = "🔒 Closed"
@@ -272,6 +275,9 @@ class TradeChatActivity : BaseActivity() {
                 cardReadOnlyBanner.visibility = View.VISIBLE
                 tvReadOnlyReason.text = access.reason
                 layoutInputBar.visibility = View.GONE
+                isReadOnly = true
+                expiryHandler.removeCallbacks(expiryRunnable)
+                tvTradeSubtitle.text = "Chat closed"
             }
             is TradeChatManager.ChatAccess.Denied -> {
                 Toast.makeText(this, access.reason, Toast.LENGTH_LONG).show()
@@ -280,12 +286,25 @@ class TradeChatActivity : BaseActivity() {
         }
     }
 
+    private fun scheduleExpiry(deadline: Long) {
+        expiryHandler.removeCallbacks(expiryRunnable)
+        if (deadline == Long.MAX_VALUE) return
+        val wait = deadline - ModerationClient.now() + 500
+        if (wait > 0) expiryHandler.postDelayed(expiryRunnable, wait)
+    }
+
+    private fun closesText(deadline: Long): String =
+        if (deadline == Long.MAX_VALUE) "Chat open"
+        else "Closes " + java.text.SimpleDateFormat(
+            "d MMM, h:mm a",
+            java.util.Locale.getDefault()
+        ).format(java.util.Date(deadline))
+
     private fun sendTextMessage(text: String) {
         if (text.length > MAX_MESSAGE_LENGTH) {
             Toast.makeText(this, "Message is too long.", Toast.LENGTH_SHORT).show()
             return
         }
-        // UX shortcut only. The server re-checks on every message.
         if (moderationState.isBlockedAt(ModerationClient.now())) {
             showRestrictionDialog(moderationState)
             return
@@ -519,7 +538,7 @@ class TradeChatActivity : BaseActivity() {
         )
     }
 
-    // ---------- Delete message (Part 2) ----------
+    // ---------- Delete message (Phase 2: server-side) ----------
     private val DELETE_FOR_EVERYONE_WINDOW_MS = 60 * 60 * 1000L
 
     private fun dangerBg() = if (isDarkMode) Color.parseColor("#B3261E") else Color.parseColor("#DC2626")
@@ -540,7 +559,7 @@ class TradeChatActivity : BaseActivity() {
             setOnClickListener { dialog.dismiss(); deleteForMe(message) }
             layoutParams = matchWrap(bottom = dp(8))
         })
-        if (isMine && withinWindow) {
+        if (!isReadOnly && isMine && withinWindow) {
             root.addView(pillButton("Delete for everyone", secondaryBtnBg(), dangerText()).apply {
                 setOnClickListener { dialog.dismiss(); confirmDeleteForEveryone(message) }
                 layoutParams = matchWrap(bottom = dp(8))
@@ -561,38 +580,22 @@ class TradeChatActivity : BaseActivity() {
         ) { deleteForEveryone(message) }
     }
 
-    private fun messageRef(message: TradeChatMessage) =
-        db.collection("trades").document(tradeId).collection("messages").document(message.id)
+    private fun deleteForMe(message: TradeChatMessage) = deleteViaServer(message, "me")
+    private fun deleteForEveryone(message: TradeChatMessage) = deleteViaServer(message, "everyone")
 
-    private fun deleteForMe(message: TradeChatMessage) {
-        messageRef(message)
-            .update("deletedFor", FieldValue.arrayUnion(currentUserEmail))
-            .addOnFailureListener { e ->
-                Toast.makeText(this, "Failed to delete: ${e.message}", Toast.LENGTH_SHORT).show()
+    private fun deleteViaServer(message: TradeChatMessage, mode: String) {
+        if (isReadOnly) {
+            Toast.makeText(this, "This chat is read-only.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        lifecycleScope.launch {
+            TradeChatManager.deleteMessage(tradeId, message.id, mode).onFailure {
+                Toast.makeText(this@TradeChatActivity, it.message ?: "Failed to delete", Toast.LENGTH_SHORT).show()
             }
+        }
     }
 
-    private fun deleteForEveryone(message: TradeChatMessage) {
-        messageRef(message)
-            .update(
-                mapOf(
-                    "deleted" to true,
-                    "text" to "This message was deleted",
-                    "fileUrl" to null,
-                    "fileName" to null,
-                    "fileSize" to 0L,
-                    "mimeType" to null,
-                    "storagePath" to null,
-                    "linkUrl" to null,
-                    "linkPlatform" to null
-                )
-            )
-            .addOnFailureListener { e ->
-                Toast.makeText(this, "Failed to delete: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
-    }
-
-    // ---------- Dialog theme helpers (same palette as ChatActivity) ----------
+    // ---------- Dialog theme helpers ----------
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun dialogBg() = if (isDarkMode) Color.parseColor("#16232E") else Color.WHITE
@@ -648,7 +651,6 @@ class TradeChatActivity : BaseActivity() {
         layoutParams = matchWrap(bottom = dp(16))
     }
 
-    /** Reusable themed confirm dialog: [Cancel] [Continue] */
     private fun showConfirmDialog(
         emoji: String,
         title: String,
@@ -696,7 +698,7 @@ class TradeChatActivity : BaseActivity() {
         val dialog = BottomSheetDialog(this)
         val sheetView = LayoutInflater.from(this)
             .inflate(R.layout.bottom_sheet_trade_chat_attach, null, false)
-        sheetView.setBackgroundColor(dialogBg()) // dark-mode friendly sheet
+        sheetView.setBackgroundColor(dialogBg())
         dialog.setContentView(sheetView)
 
         val partner = tvChatPartnerName.text
@@ -716,7 +718,7 @@ class TradeChatActivity : BaseActivity() {
             showConfirmDialog(
                 emoji = "🎥",
                 title = "Share a video?",
-                message = "You'll choose a video (up to 100 MB) from your device and it will be uploaded and shared with $partner.",
+                message = "You'll choose a video (up to 50 MB) from your device and it will be uploaded and shared with $partner.",
                 confirmLabel = "Choose video"
             ) { videoPickerLauncher.launch("video/*") }
         }
@@ -784,77 +786,56 @@ class TradeChatActivity : BaseActivity() {
     }
 
     private fun handleFileSelected(uri: Uri, isVideo: Boolean) {
+        if (isReadOnly) {
+            Toast.makeText(this, "This chat is read-only.", Toast.LENGTH_SHORT).show()
+            return
+        }
         val (name, size) = queryFileInfo(uri)
-        val mime = contentResolver.getType(uri) ?: (if (isVideo) "video/mp4" else "application/octet-stream")
-
         progressUpload.visibility = View.VISIBLE
         lifecycleScope.launch {
-            try {
-                val uploadResult = TradeChatManager.uploadTradeAttachment(
-                    tradeId = tradeId,
-                    userEmail = currentUserEmail,
-                    uri = uri,
-                    originalName = name,
-                    mimeType = mime,
-                    context = this@TradeChatActivity
-                )
-
-                if (uploadResult.isSuccess) {
-                    val attachment = uploadResult.getOrNull()
-                    TradeChatManager.sendMessage(
-                        tradeId = tradeId,
-                        senderEmail = currentUserEmail,
-                        senderName = currentUserName,
-                        text = if (isVideo) "Shared a learning video / recording" else "Shared a document",
-                        attachment = attachment
-                    )
-                } else {
-                    Toast.makeText(
-                        this@TradeChatActivity,
-                        "Upload failed: ${uploadResult.exceptionOrNull()?.message}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "File sharing failed", e)
-                Toast.makeText(this@TradeChatActivity, "Upload error: ${e.message}", Toast.LENGTH_LONG).show()
-            } finally {
-                progressUpload.visibility = View.GONE
+            val r = TradeChatManager.sendFile(this@TradeChatActivity, tradeId, uri, name, size)
+            progressUpload.visibility = View.GONE
+            r.onFailure {
+                Log.e(TAG, "File sharing failed", it)
+                Toast.makeText(this@TradeChatActivity, it.message ?: "Upload failed", Toast.LENGTH_LONG).show()
             }
         }
     }
 
     private fun downloadAttachment(message: TradeChatMessage) {
-        val url = message.fileUrl ?: return
         val fileName = message.fileName ?: "Trade_Attachment"
-
-        try {
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                setTitle(fileName)
-                setDescription("Downloading file from SkillSwap Trade Chat")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+        lifecycleScope.launch {
+            val url = TradeChatManager.getFileUrl(tradeId, message.id, stream = false).getOrElse {
+                Toast.makeText(this@TradeChatActivity, it.message ?: "Cannot download", Toast.LENGTH_SHORT).show()
+                return@launch
             }
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-            dm?.enqueue(request)
-            Toast.makeText(this, "Downloading $fileName...", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            // Fallback to browser download if DownloadManager is restricted
             try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            } catch (err: Exception) {
-                Toast.makeText(this, "Cannot download: ${err.message}", Toast.LENGTH_SHORT).show()
+                val request = DownloadManager.Request(Uri.parse(url)).apply {
+                    setTitle(fileName)
+                    setDescription("Downloading file from SkillSwap Trade Chat")
+                    setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                }
+                (getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.enqueue(request)
+                Toast.makeText(this@TradeChatActivity, "Downloading $fileName...", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                catch (err: Exception) { Toast.makeText(this@TradeChatActivity, "Cannot download: ${err.message}", Toast.LENGTH_SHORT).show() }
             }
         }
     }
 
     private fun playVideo(message: TradeChatMessage) {
-        val url = message.fileUrl ?: return
-        val intent = Intent(this, VideoPlayerActivity::class.java).apply {
-            putExtra("videoUrl", url)
-            putExtra("skillTitle", message.fileName ?: "Trade Recording")
+        lifecycleScope.launch {
+            val url = TradeChatManager.getFileUrl(tradeId, message.id, stream = true).getOrElse {
+                Toast.makeText(this@TradeChatActivity, it.message ?: "Cannot play video", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            startActivity(Intent(this@TradeChatActivity, VideoPlayerActivity::class.java).apply {
+                putExtra("videoUrl", url)
+                putExtra("skillTitle", message.fileName ?: "Trade Recording")
+            })
         }
-        startActivity(intent)
     }
 
     private fun queryFileInfo(uri: Uri): Pair<String, Long> {
@@ -876,5 +857,6 @@ class TradeChatActivity : BaseActivity() {
         super.onDestroy()
         messagesListener?.remove()
         tradeListener?.remove()
+        expiryHandler.removeCallbacks(expiryRunnable)
     }
 }

@@ -7,28 +7,22 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.tasks.await
+import org.json.JSONObject
+import java.util.UUID
 
 /**
- * Single source of truth for trade mutations, availability checks,
- * state transitions, notifications, and meeting-reminder scheduling.
+ * Single source of truth for trade mutations, availability checks, state
+ * transitions, notifications, and meeting-reminder scheduling.
  *
- * All writes that must be atomic are wrapped in Firestore transactions.
+ * Phase 3 additions:
+ *   • Change requests (reschedule / session_cancel / trade_cancel / early_end)
+ *     are created / responded to / withdrawn via the chat-gateway.
+ *   • cancelTrade() on an accepted or schedule_finalized trade becomes a
+ *     mutual-cancel request rather than an immediate write — see [CancelResult].
+ *   • listenToTradeRequests() exposes the pending request list to the UI.
  *
- * Points / Material upgrade:
- *   • createTrade validates the exchange method and (softly) pre-checks balance
- *   • acceptTrade / acceptCounterSchedule set finalExchangeMethod + finalPoints
- *   • counterTrade replaces counterSchedule (schedule-only) with a full
- *     points-or-material counter
- *   • updateStatus transfers points atomically inside the completion transaction
- *   • updateStatus also cancels meeting reminders on completion (bug fix)
- *
- * Backward compat: legacy trades with no exchangeMethod field decode to
- * MATERIAL and skip the point-transfer path entirely.
- *
- * FIX (this version):
- *   completeTrade() now rejects receiver-initiated completion of POINTS trades
- *   with a clear user-facing message, instead of letting Firestore reject the
- *   two-way credit transfer with an opaque PERMISSION_DENIED.
+ * All writes that must be atomic (accept / counter / points transfer) still
+ * happen in a single Firestore transaction.
  */
 object TradeManager {
 
@@ -36,19 +30,20 @@ object TradeManager {
 
     private val db: FirebaseFirestore by lazy { FirebaseFirestore.getInstance() }
 
+    // ─────────────────────────────────────────────────────────────
+    // CANCEL OUTCOME
+    // ─────────────────────────────────────────────────────────────
+
+    /** The trade either went straight to CANCELLED, or a mutual-cancel request is pending. */
+    sealed class CancelResult {
+        data object CancelledImmediately : CancelResult()
+        data class RequestSent(val requestId: String) : CancelResult()
+    }
+
     // ═════════════════════════════════════════════════════════════
     // CREATE
     // ═════════════════════════════════════════════════════════════
 
-    /**
-     * Creates a new PENDING trade. Rejects:
-     *   • self-trades
-     *   • missing fields
-     *   • schedules in the past
-     *   • schedules the requester already has a conflict with
-     *   • duplicate active requests between the same pair for the same resource
-     *   • POINTS offers that exceed the requester's current balance
-     */
     suspend fun createTrade(trade: Trade): Result<String> = runCatching {
         require(trade.requesterId.isNotBlank()) { "Missing requester" }
         require(trade.receiverId.isNotBlank()) { "Missing receiver" }
@@ -83,11 +78,8 @@ object TradeManager {
         }
         val firstSchedule = sessionsToSave.first().startMillis
 
-        // Validate the exchange side (POINTS vs MATERIAL)
         TradeValidator.validateExchangeMethod(trade)?.let { throw IllegalStateException(it) }
 
-        // Soft balance pre-check for POINTS offers. The authoritative check
-        // still happens at completion time inside the transaction.
         if (trade.exchangeMethod == ExchangeMethod.POINTS.value && trade.offeredPoints > 0) {
             val requesterSnap = db.collection("users")
                 .whereEqualTo("email", trade.requesterId)
@@ -101,7 +93,6 @@ object TradeManager {
             }
         }
 
-        // ── Duplicate active-request guard ──
         val existing = db.collection("trades")
             .whereEqualTo("requesterId", trade.requesterId)
             .whereEqualTo("receiverId", trade.receiverId)
@@ -128,7 +119,6 @@ object TradeManager {
         val docRef = db.collection("trades").document()
         val now = System.currentTimeMillis()
 
-        // Legacy mirrors: keep admin screens and old adapters working.
         val legacyOfferedText =
             if (trade.exchangeMethod == ExchangeMethod.POINTS.value)
                 "${trade.offeredPoints} points"
@@ -163,16 +153,9 @@ object TradeManager {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // ACCEPT (finalizes the ORIGINAL offer's exchange method)
+    // ACCEPT
     // ═════════════════════════════════════════════════════════════
 
-    /**
-     * Receiver accepts the trade. Finalizes the schedule AND the exchange
-     * method/points based on the requester's original offer.
-     * Notifies the requester.
-     *
-     * Caller should follow with scheduleRemindersAfterFinalize(context, tradeId).
-     */
     suspend fun acceptTrade(tradeId: String, currentUserEmail: String): Result<Unit> = runCatching {
         val snap = db.collection("trades").document(tradeId).get().await()
         require(snap.exists()) { "Trade not found" }
@@ -184,7 +167,7 @@ object TradeManager {
             preTrade.effectiveProposedSessions.map { it.copy(status = TradeSessionStatus.CONFIRMED.value) }
         }
         val schedule = sessionsToFinalize.firstOrNull()?.startMillis ?:
-            if (preTrade.counterSchedule > 0L) preTrade.counterSchedule else preTrade.proposedSchedule
+        if (preTrade.counterSchedule > 0L) preTrade.counterSchedule else preTrade.proposedSchedule
 
         require(schedule > System.currentTimeMillis()) { "Scheduled time has already passed" }
 
@@ -218,7 +201,6 @@ object TradeManager {
             requesterEmail = trade.requesterId
             receiverName = trade.receiverName
 
-            // Finalize the exchange based on the ORIGINAL offer
             val finalMethod = when {
                 trade.isPointsExchange -> ExchangeMethod.POINTS.value
                 else -> ExchangeMethod.MATERIAL.value
@@ -262,19 +244,9 @@ object TradeManager {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // COUNTER (points OR material, plus optional schedule)
+    // COUNTER
     // ═════════════════════════════════════════════════════════════
 
-    /**
-     * Receiver proposes a counter-offer. Can change:
-     *   • the exchange method (POINTS or MATERIAL)
-     *   • the points (if POINTS)
-     *   • the resources on either side (if MATERIAL)
-     *   • the schedule (if `newSchedule > 0`)
-     *   • an optional message
-     *
-     * Exactly ONE counter is allowed per trade.
-     */
     suspend fun counterTrade(
         tradeId: String,
         currentUserEmail: String,
@@ -290,7 +262,6 @@ object TradeManager {
         counterSessions: List<TradeSession> = emptyList(),
         message: String = ""
     ): Result<Unit> = runCatching {
-        // Pre-validate the counter payload
         TradeValidator.validateCounterOffer(
             counterExchangeMethod, counterPoints,
             counterRequestedResourceId, counterOfferedResourceId,
@@ -379,12 +350,6 @@ object TradeManager {
         )
     }
 
-    /**
-     * @deprecated Kept for backward compat with any external caller.
-     * Use [counterTrade] which supports points/material in addition to
-     * schedule changes. This wrapper delegates to it with the original
-     * offer's exchange method so the counter is still a valid round-trip.
-     */
     @Deprecated("Use counterTrade()")
     suspend fun counterSchedule(
         tradeId: String,
@@ -411,14 +376,9 @@ object TradeManager {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // ACCEPT COUNTER (finalizes the COUNTER's exchange method)
+    // ACCEPT COUNTER
     // ═════════════════════════════════════════════════════════════
 
-    /**
-     * Requester accepts the receiver's counter-offer. Finalizes the schedule
-     * AND the exchange method/points based on the COUNTER.
-     * Caller should follow with scheduleRemindersAfterFinalize(context, tradeId).
-     */
     suspend fun acceptCounterSchedule(
         tradeId: String,
         currentUserEmail: String
@@ -433,7 +393,7 @@ object TradeManager {
             preTrade.effectiveCounterSessions.map { it.copy(status = TradeSessionStatus.CONFIRMED.value) }
         }
         val schedule = sessionsToFinalize.firstOrNull()?.startMillis ?:
-            if (preTrade.counterSchedule > 0L) preTrade.counterSchedule else preTrade.proposedSchedule
+        if (preTrade.counterSchedule > 0L) preTrade.counterSchedule else preTrade.proposedSchedule
 
         require(schedule > System.currentTimeMillis()) { "Counter time has already passed" }
 
@@ -465,7 +425,6 @@ object TradeManager {
 
             receiverEmail = trade.receiverId
 
-            // Finalize based on the COUNTER's exchange method (or preserve original if schedule-only counter)
             val finalMethod = when {
                 trade.counterExchangeMethod.isNotBlank() ->
                     if (trade.isCounterPoints) ExchangeMethod.POINTS.value else ExchangeMethod.MATERIAL.value
@@ -529,36 +488,53 @@ object TradeManager {
         notifyCounterpart = true
     )
 
+    /**
+     * Phase 3: cancellation flow depends on the trade's current status.
+     *   • PENDING / COUNTER_PROPOSED → immediate (as before)
+     *   • ACCEPTED / SCHEDULE_FINALIZED → mutual request via the gateway;
+     *     returns [CancelResult.RequestSent].
+     */
     suspend fun cancelTrade(
         tradeId: String,
         currentUserEmail: String,
         reason: String = ""
-    ): Result<Unit> = updateStatus(
-        tradeId = tradeId,
-        currentUserEmail = currentUserEmail,
-        newStatus = TradeStatus.CANCELLED,
-        reason = reason,
-        allowFrom = listOf(
-            TradeStatus.PENDING,
-            TradeStatus.COUNTER_PROPOSED,
-            TradeStatus.ACCEPTED,
-            TradeStatus.SCHEDULE_FINALIZED
-        ),
-        notifyCounterpart = true
-    )
+    ): Result<CancelResult> = runCatching {
+        val snap = db.collection("trades").document(tradeId).get().await()
+        require(snap.exists()) { "Trade not found" }
+        val trade = snap.toObject(Trade::class.java)
+            ?: throw IllegalStateException("Invalid trade")
+        require(trade.hasParticipant(currentUserEmail)) { "Not your trade" }
 
-    /**
-     * Completes a trade. For POINTS trades, only the requester (the payer)
-     * may complete — the transaction writes to both user docs, and the
-     * Firestore rules prevent the receiver from decreasing another user's
-     * credits. Rejecting receiver-initiated completion here gives a clear
-     * error message instead of an opaque PERMISSION_DENIED.
-     */
+        val status = trade.statusEnum
+        when (status) {
+            TradeStatus.ACCEPTED, TradeStatus.SCHEDULE_FINALIZED -> {
+                val requestId = createTradeRequest(
+                    tradeId = tradeId,
+                    currentUserEmail = currentUserEmail,
+                    type = "trade_cancel",
+                    reason = reason
+                ).getOrThrow()
+                CancelResult.RequestSent(requestId)
+            }
+            TradeStatus.PENDING, TradeStatus.COUNTER_PROPOSED -> {
+                updateStatus(
+                    tradeId = tradeId,
+                    currentUserEmail = currentUserEmail,
+                    newStatus = TradeStatus.CANCELLED,
+                    reason = reason,
+                    allowFrom = listOf(TradeStatus.PENDING, TradeStatus.COUNTER_PROPOSED),
+                    notifyCounterpart = true
+                ).getOrThrow()
+                CancelResult.CancelledImmediately
+            }
+            else -> throw IllegalStateException("This trade can no longer be cancelled (status=${trade.status})")
+        }
+    }
+
     suspend fun completeTrade(
         tradeId: String,
         currentUserEmail: String
     ): Result<Unit> = runCatching {
-        // Points trades: only the requester can complete.
         val pre = db.collection("trades").document(tradeId).get().await()
             .toObject(Trade::class.java)
             ?: throw IllegalStateException("Trade not found")
@@ -580,12 +556,6 @@ object TradeManager {
         ).getOrThrow()
     }
 
-    /**
-     * Atomic state transition. On COMPLETED with agreedPoints > 0, transfers
-     * the points in the SAME transaction as the status update — insufficient
-     * balance aborts the whole thing (the trade stays SCHEDULE_FINALIZED).
-     * Cancels the WorkManager meeting reminders on completion.
-     */
     private suspend fun updateStatus(
         tradeId: String,
         currentUserEmail: String,
@@ -596,7 +566,6 @@ object TradeManager {
         isCompletion: Boolean = false
     ): Result<Unit> = runCatching {
 
-        // ── Pre-resolve user refs when we might transfer points ──
         var requesterRef: DocumentReference? = null
         var receiverRef: DocumentReference? = null
         if (isCompletion) {
@@ -647,12 +616,10 @@ object TradeManager {
                 "updatedAt" to Timestamp(now / 1000, 0)
             )
 
-            // ── Atomic point transfer (only on completion) ──
             if (newStatus == TradeStatus.COMPLETED && trade.agreedPoints > 0) {
                 val rr = requesterRef ?: throw IllegalStateException("Requester ref missing")
                 val rc = receiverRef ?: throw IllegalStateException("Receiver ref missing")
 
-                // All reads BEFORE any writes
                 val requesterCredits = tx.get(rr).getLong("credits")?.toInt() ?: 0
                 if (requesterCredits < trade.agreedPoints) {
                     throw IllegalStateException(
@@ -661,7 +628,6 @@ object TradeManager {
                 }
                 val receiverCredits = tx.get(rc).getLong("credits")?.toInt() ?: 0
 
-                // Writes
                 tx.update(rr, "credits", requesterCredits - trade.agreedPoints)
                 tx.update(rc, "credits", receiverCredits + trade.agreedPoints)
 
@@ -691,8 +657,6 @@ object TradeManager {
             tx.update(ref, update)
         }.await()
 
-        // ── Post-transaction side-effects (best-effort) ──
-
         if (transferApplied) {
             try {
                 val trade = db.collection("trades").document(tradeId).get().await()
@@ -717,7 +681,6 @@ object TradeManager {
         }
 
         if (isCompletion) {
-            // Bump counters (unchanged existing behaviour)
             try {
                 val trade = db.collection("trades").document(tradeId).get().await()
                     .toObject(Trade::class.java)
@@ -732,8 +695,6 @@ object TradeManager {
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to bump completedTrades for $tradeId", e)
             }
-
-            // Cancel meeting reminders on completion (fixes existing bug)
             cancelRemindersForTrade(tradeId)
         }
 
@@ -765,14 +726,86 @@ object TradeManager {
     }
 
     // ═════════════════════════════════════════════════════════════
+    // TRADE CHANGE REQUESTS (Phase 3)
+    // ═════════════════════════════════════════════════════════════
+
+    suspend fun createTradeRequest(
+        tradeId: String,
+        currentUserEmail: String,
+        type: String,
+        sessionId: String = "",
+        newStart: Long = 0L,
+        newDuration: Int = 0,
+        reason: String = ""
+    ): Result<String> = runCatching {
+        val requestId = "req_" + UUID.randomUUID().toString().replace("-", "").take(20)
+        val payload = JSONObject()
+            .put("tradeId", tradeId)
+            .put("requestId", requestId)
+            .put("type", type)
+            .put("reason", reason)
+        if (sessionId.isNotBlank()) payload.put("sessionId", sessionId)
+        if (type == "reschedule") {
+            payload.put("newStart", newStart)
+            payload.put("newDuration", newDuration)
+        }
+
+        val r = ChatGateway.call("trade-request/create", payload)
+        if (!r.ok) throw IllegalStateException(r.errorText())
+        requestId
+    }
+
+    suspend fun respondTradeRequest(
+        tradeId: String,
+        requestId: String,
+        action: String, // "accept" | "reject" | "counter"
+        counterRequestId: String = "",
+        newStart: Long = 0L,
+        newDuration: Int = 0
+    ): Result<Unit> = runCatching {
+        val payload = JSONObject()
+            .put("tradeId", tradeId)
+            .put("requestId", requestId)
+            .put("action", action)
+        if (action == "counter") {
+            payload.put("counterRequestId", counterRequestId)
+            payload.put("newStart", newStart)
+            payload.put("newDuration", newDuration)
+        }
+        val r = ChatGateway.call("trade-request/respond", payload)
+        if (!r.ok) throw IllegalStateException(r.errorText())
+    }
+
+    suspend fun withdrawTradeRequest(
+        tradeId: String,
+        requestId: String
+    ): Result<Unit> = runCatching {
+        val r = ChatGateway.call(
+            "trade-request/withdraw",
+            JSONObject().put("tradeId", tradeId).put("requestId", requestId)
+        )
+        if (!r.ok) throw IllegalStateException(r.errorText())
+    }
+
+    fun listenToTradeRequests(
+        tradeId: String,
+        onUpdate: (List<PendingRequest>) -> Unit,
+        onError: (Exception) -> Unit
+    ): ListenerRegistration =
+        db.collection("trades").document(tradeId).collection("requests")
+            .whereEqualTo("status", "pending")
+            .addSnapshotListener { snap, err ->
+                if (err != null) { onError(err); return@addSnapshotListener }
+                val list = snap?.documents?.mapNotNull { d ->
+                    d.toObject(PendingRequest::class.java)?.copy(id = d.id)
+                } ?: emptyList()
+                onUpdate(list)
+            }
+
+    // ═════════════════════════════════════════════════════════════
     // AVAILABILITY
     // ═════════════════════════════════════════════════════════════
 
-    /**
-     * Non-throwing availability check.
-     * A user is "unavailable" if any ACTIVE trade they're part of has an
-     * effective schedule within ±30 min of [timestamp].
-     */
     suspend fun isUserAvailable(
         userId: String,
         timestamp: Long,
@@ -801,9 +834,7 @@ object TradeManager {
             val allDocs = asRequester.documents + asReceiver.documents
             val all = allDocs
                 .filter { doc -> excludeTradeId == null || doc.id != excludeTradeId }
-                .mapNotNull { doc ->
-                    doc.toObject(Trade::class.java)?.copy(id = doc.id)
-                }
+                .mapNotNull { doc -> doc.toObject(Trade::class.java)?.copy(id = doc.id) }
 
             all.none { t ->
                 val sessionsToCheck = t.effectiveSessions
@@ -818,7 +849,7 @@ object TradeManager {
             }
         } catch (e: Exception) {
             Log.e(TAG, "isUserAvailable failed — defaulting to available", e)
-            true // fail-open
+            true
         }
     }
 
@@ -844,10 +875,6 @@ object TradeManager {
     // REMINDERS
     // ═════════════════════════════════════════════════════════════
 
-    /**
-     * Schedules the 24h and 1h WorkManager reminders for a trade
-     * whose schedule has just been finalized.
-     */
     suspend fun scheduleRemindersAfterFinalize(context: android.content.Context, tradeId: String) {
         try {
             val doc = db.collection("trades").document(tradeId).get().await()
@@ -857,13 +884,11 @@ object TradeManager {
                 return
             }
             MeetingReminderScheduler.scheduleForTrade(context.applicationContext, trade)
-            Log.d(TAG, "Reminders scheduled for trade $tradeId")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to schedule reminders for $tradeId", e)
         }
     }
 
-    /** Cancels pending reminders (call on cancel/reject). */
     fun cancelReminders(context: android.content.Context, tradeId: String) {
         try {
             MeetingReminderScheduler.cancelForTrade(context.applicationContext, tradeId)
@@ -872,20 +897,11 @@ object TradeManager {
         }
     }
 
-    /**
-     * Context-free reminder cancellation for internal use (e.g. on completion).
-     * Uses the AppContext singleton; if it wasn't initialized, this is a no-op
-     * (the reminder worker checks trade status and skips non-finalized trades
-     * anyway, so no notification is ever shown).
-     */
     private fun cancelRemindersForTrade(tradeId: String) {
         try {
             val ctx = AppContext.get()
             if (ctx != null) {
                 MeetingReminderScheduler.cancelForTrade(ctx.applicationContext, tradeId)
-                Log.d(TAG, "Reminders cancelled for trade $tradeId")
-            } else {
-                Log.w(TAG, "AppContext not initialized — skipping reminder cancel for $tradeId")
             }
         } catch (e: Exception) {
             Log.e(TAG, "cancelRemindersForTrade failed for $tradeId", e)
@@ -932,10 +948,20 @@ object TradeManager {
                     messageType = TradeChatMessage.TYPE_SYSTEM
                 )
                 messagesRef.document(sysMsg.id).set(sysMsg).await()
-                Log.d(TAG, "Initialized trade chat for $tradeId")
+                Log.d(TAG, "initTradeChat initialized $tradeId")
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize trade chat message for $tradeId", e)
+            Log.e(TAG, "initTradeChat failed for $tradeId", e)
         }
     }
 }
+
+/** Friendly message from a gateway error response. File-private. */
+private fun GatewayResponse.errorText(): String =
+    json?.optString("message")?.takeIf { it.isNotBlank() } ?: when (httpStatus) {
+        401 -> "Please sign in again."
+        403 -> "You don't have access to this trade."
+        409 -> "This trade changed. Please refresh and try again."
+        412 -> "This trade is not in a valid state for that action."
+        else -> "Something went wrong. Please try again."
+    }

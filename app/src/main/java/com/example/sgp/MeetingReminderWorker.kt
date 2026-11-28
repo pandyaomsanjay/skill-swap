@@ -52,8 +52,8 @@ class MeetingReminderWorker(
         return try {
             val snap = Tasks.await(db.collection("trades").document(tradeId).get())
             val status = snap.getString("status").orEmpty()
-            if (status != TradeStatus.SCHEDULE_FINALIZED.value &&
-                status != TradeStatus.ACCEPTED.value) {
+            // Phase 4 check: Do not send reminders if the trade was completed, cancelled, or rejected
+            if (status != TradeStatus.SCHEDULE_FINALIZED.value && status != TradeStatus.ACCEPTED.value) {
                 return Result.success()
             }
 
@@ -116,7 +116,6 @@ class MeetingReminderWorker(
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .build()
 
-        // Use a stable id so re-scheduling doesn't stack duplicate notifications
         nm.notify((userId + title).hashCode(), notif)
     }
 

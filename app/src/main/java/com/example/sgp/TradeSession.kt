@@ -9,6 +9,10 @@ import java.util.Locale
  *
  * Fully supports multiple sessions per trade while remaining backward compatible
  * with legacy single-session trades.
+ *
+ * Phase 3: `actualEndMillis` is set by the server when an "early end" request
+ * is mutually accepted. When > 0, the chat deadline is computed from it instead
+ * of the planned `endMillis`.
  */
 data class TradeSession(
     var id: String = "",
@@ -16,14 +20,22 @@ data class TradeSession(
     var durationMinutes: Int = 60,
     var endMillis: Long = 0L,
     var status: String = TradeSessionStatus.PROPOSED.value,
-    var isModifiedInCounter: Boolean = false
+    var isModifiedInCounter: Boolean = false,
+    var actualEndMillis: Long = 0L
 ) {
     /** Auto-computes endMillis if not explicitly set or invalid. */
     val effectiveEndMillis: Long
         get() = if (endMillis > startMillis) endMillis else startMillis + (durationMinutes.coerceAtLeast(1) * 60 * 1000L)
 
+    /** End of session as recorded by the server (early end), or the planned end. */
+    val realEndMillis: Long
+        get() = if (actualEndMillis > 0L) actualEndMillis else effectiveEndMillis
+
     val sessionStatus: TradeSessionStatus
         get() = TradeSessionStatus.fromString(status)
+
+    val isLive: Boolean
+        get() = sessionStatus != TradeSessionStatus.CANCELLED && sessionStatus != TradeSessionStatus.COMPLETED
 
     /** Formats date, e.g. "5 Nov 2026". */
     val formattedDate: String
@@ -44,7 +56,7 @@ data class TradeSession(
         get() {
             if (startMillis <= 0L) return "—"
             val timeFmt = SimpleDateFormat("h:mm a", Locale.getDefault())
-            return "${timeFmt.format(Date(startMillis))} – ${timeFmt.format(Date(effectiveEndMillis))}"
+            return "${timeFmt.format(Date(startMillis))} – ${timeFmt.format(Date(realEndMillis))}"
         }
 
     /** Formats full line, e.g. "Session 1 — 5 November 2026, 2:30–3:30 PM (60 min)". */

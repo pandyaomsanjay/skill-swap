@@ -17,7 +17,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-
 class TradeChatAdapter(
     private val messages: List<TradeChatMessage>,
     private val currentUserEmail: String,
@@ -158,7 +157,8 @@ class TradeChatAdapter(
         }
 
         // ── Document attachment ──
-        if (msg.messageType == TradeChatMessage.TYPE_DOCUMENT && !msg.fileUrl.isNullOrBlank()) {
+        // CRITICAL FIX: We check msg.hasFile instead of !msg.fileUrl.isNullOrBlank()
+        if (msg.messageType == TradeChatMessage.TYPE_DOCUMENT && msg.hasFile) {
             holder.cardDocumentAttachment.visibility = View.VISIBLE
             holder.tvDocName.text = msg.fileName ?: "Shared Document"
             holder.tvDocSize.text = TradeChatMessage.formatFileSize(msg.fileSize)
@@ -170,7 +170,8 @@ class TradeChatAdapter(
         }
 
         // ── Video attachment ──
-        if (msg.messageType == TradeChatMessage.TYPE_VIDEO && !msg.fileUrl.isNullOrBlank()) {
+        // CRITICAL FIX: We check msg.hasFile instead of !msg.fileUrl.isNullOrBlank()
+        if (msg.messageType == TradeChatMessage.TYPE_VIDEO && msg.hasFile) {
             holder.cardVideoAttachment.visibility = View.VISIBLE
             holder.tvVideoName.text = msg.fileName ?: "Learning Video / Recording"
             holder.tvVideoSize.text = TradeChatMessage.formatFileSize(msg.fileSize)

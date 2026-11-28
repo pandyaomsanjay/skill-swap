@@ -9,6 +9,9 @@
   rootCard.setCardBackgroundColor(...) / strokeColor / text colors there,
   the same way SkillAdapter does for cardBg / cardStroke / textPrimary /
   textSecondary. Share TradeAdapter.kt and this can be wired up fully.
+
+  PHASE 3: tvRequestPending is hidden by default. TradeAdapter must set
+  its visibility to VISIBLE when the trade has a pending request.
 -->
 <com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -63,6 +66,23 @@
                 android:textStyle="bold"
                 android:maxLines="1"
                 android:ellipsize="end" />
+
+            <!-- Phase 3: shown when a reschedule/cancel/early-end request is pending -->
+            <TextView
+                android:id="@+id/tvRequestPending"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:text="Request pending"
+                android:textColor="#7C3AED"
+                android:textSize="10sp"
+                android:textStyle="bold"
+                android:background="@drawable/status_pill_bg"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/tvStatus"
