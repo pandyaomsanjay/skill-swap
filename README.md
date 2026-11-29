@@ -15,15 +15,16 @@ Users can create profiles, add skills, upload learning resources, discover other
 * 🎯 Skill Management
 * 📦 Multi-Type Resource Uploads (Video, Notes, PDF, Document, Course, Live Session)
 * 🔄 Skill Exchange / Trade Requests with Scheduling & Counter-Scheduling
+* 🔁 **Trade Change Requests** (reschedule, session cancel, trade cancel, early end) with mutual approval
 * 🗂️ 5-Tab Trade Dashboard (Incoming, Sent, Active, Completed, Closed)
-* ⏰ Meeting Reminders & Notifications (WorkManager)
+* ⏰ Meeting Reminders & Notifications (WorkManager, with server-side scheduled reminders)
 * 💬 Real-Time Chat
 * 🛡️ Encrypted Chat with 3-Stage Ban Escalation (24h → 48h → Permanent) & Admin Unban
 * ⚖️ User Appeal System for Banned Users
 * 🎥 Skill Video Sharing
 * 📑 Skill Playlists
 * ⭐ Ratings & Feedback
-* 🔔 OneSignal Push Notifications
+* 🔔 **Server-Side OneSignal Push Notifications** (chat, trade events, files, requests, reminders, chat expiry)
 * 📍 Location Support
 * 🔎 Skill Discovery
 * 🌐 Multi-Language Support
@@ -154,6 +155,8 @@ Requester Accepts Counter-Schedule (if any)
         ↓
 Schedule Finalized
         ↓
+Reschedule / Cancel Session / End Early (mutual approval)
+        ↓
 Complete / Cancel Trade
         ↓
 Rating & Feedback
@@ -188,6 +191,7 @@ Before sending a trade request, users pick which of their own resources to offer
 * Requester & Receiver
 * Requested Resource & Offered Resource details
 * Proposed schedule / counter-schedule
+* Finalized sessions (`finalizedSessions`) and chat closing deadline (`chatClosingDeadline`)
 * Trade status
 * Completion & cancellation timestamps
 * Live session data (if applicable)
@@ -207,22 +211,98 @@ MyTradesActivity.kt
 
 ---
 
+## 🔁 Trade Change Requests
+
+Once a trade is accepted, its schedule can only be changed through a **mutual-approval request**. The original schedule stays valid until the other participant accepts. Requests are processed by the `chat-gateway` Edge Function, which is the only component that edits `finalizedSessions`, the post-acceptance `status`, and `chatClosingDeadline`.
+
+> **Status:** Backend routes and Firestore rules are written (Phase 3, Step A). The Android screens (session actions sheet, pending-requests card, request row layout) are **not yet built** (Phase 3, Step B). `TradeManager.kt` already contains the gateway calls (`createTradeRequest`, `respondTradeRequest`, `withdrawTradeRequest`, `listenToTradeRequests`).
+
+### Request Types
+
+| Type | Effect when accepted |
+|---|---|
+| `reschedule` | Session start and duration change; may be countered |
+| `session_cancel` | Session is marked `cancelled`; the trade stays active |
+| `trade_cancel` | Trade becomes `cancelled`; chat becomes read-only |
+| `early_end` | Session is marked `completed` with a server-recorded end time |
+
+### Request Lifecycle
+
+```text
+pending → accepted | rejected | countered | withdrawn
+```
+
+A counter creates a new `pending` request addressed to the original proposer (only for reschedules). Users may counter back and forth until someone accepts or rejects.
+
+### Data Structure
+
+```text
+trades
+└── {tradeId}
+    └── requests
+        └── {requestId}
+            ├── type, status, sessionId, fromStart
+            ├── proposerId, responderId
+            ├── newStart, newDuration   (reschedule)
+            ├── endMillis               (early end, server time)
+            ├── reason, counterOf
+            └── createdAt, respondedAt
+```
+
+### Gateway Routes
+
+| Route | Purpose |
+|---|---|
+| `POST /trade-request/create` | Create a request (validated against the current session state) |
+| `POST /trade-request/respond` | Accept, reject, or counter (only the responder) |
+| `POST /trade-request/withdraw` | Proposer withdraws a pending request |
+
+### Validation Rules
+
+* The new time must be in the future and the duration must be 15–240 minutes.
+* A new time must not overlap another live session of the same trade.
+* Neither participant may have another active trade within ±30 minutes of the new time.
+* Only one pending request per session (and one pending trade cancellation).
+* A request is rejected as stale if the session changed since it was created.
+* Accept uses optimistic concurrency (`updateTime` preconditions), so a double tap or two devices cannot apply the same request twice. A repeated response returns `duplicate`.
+* After every accepted request the server recomputes `chatClosingDeadline`. If all sessions are cancelled the trade stays active and the chat stays open (deadline `0`).
+* Single-session legacy trades are converted to a one-session list on the first accepted change.
+
+### Firestore Rules
+
+Once a trade is `accepted` or `schedule_finalized`, clients cannot write `finalizedSessions`, `finalizedSchedule`, `sessions`, `chatClosingDeadline`, `cancelledAt`, `cancellationReason`, or `scheduleChangedAt`, and cannot move the trade to `cancelled`, `rejected`, `expired`, `pending` or `counter_proposed`. The `requests` subcollection is readable by the two participants and admins, and **never writable by clients**.
+
+### Known Limitations
+
+* The first accept (pending → schedule finalized) and trade completion are still written by the phone. They move to the gateway in Phase 4 together with automatic completion and the points transfer.
+* Points move only at completion, so cancellation creates no refund or deduction.
+
+---
+
 ## ⏰ Meeting Reminders & Notifications
 
-Scheduled reminders for finalized trade meetings are powered by **WorkManager**:
+Scheduled reminders for finalized trade meetings can be delivered in two ways.
+
+**1. Local reminders (WorkManager)**
 
 * Reminder **24 hours** before a finalized meeting
 * Reminder **1 hour** before a finalized meeting
 * Delivered via Android notification channels
-* Reminder records stored in Firestore
 * Reminders automatically cancelled if a trade is cancelled or rejected
 * Duplicate-reminder prevention using unique WorkManager task names
+
+Limitations: the worker does not re-read the schedule, so a rescheduled session would still fire at the old time, and only the first session of a multi-session trade is scheduled.
+
+**2. Server-side reminders (recommended)**
+
+The `chat-gateway` cron tick (see **Scheduled Jobs**) reads the **current** session times every 5 minutes and sends a push at the 24-hour and 1-hour windows for **every live session**. This handles reschedules and multi-session trades correctly. Once the cron job is running, disable the local scheduler by making `MeetingReminderScheduler.scheduleForTrade` return immediately, otherwise users receive both reminders.
 
 ### Main Components
 
 ```text
 MeetingReminderScheduler.kt
 MeetingReminderWorker.kt
+chat-gateway  →  cronTick()
 ```
 
 ---
@@ -309,6 +389,7 @@ Chat abuse is handled by a Supabase Edge Function, `chat-gateway`. Messages stay
 2. Applies the escalation rule inside a row lock (`FOR UPDATE`) — parallel messages cannot skip a stage.
 3. Encrypts the message (AES-256-GCM) only if allowed.
 4. Writes to Firestore with a service account.
+5. Sends the push notification to the recipient (server-side, see **Server-Side Push Notifications**).
 
 The client `message_id` is the idempotency key, so retries never add a second warning. Appeals and reports use database tables plus a resolve request from an admin account (`userType == "admin"`).
 
@@ -322,6 +403,7 @@ The client `message_id` is the idempotency key, so retries never add a second wa
 | `chat_review_queue` | Appeals and reports awaiting admin review |
 | `chat_ban_history` | One row per ban, closed on expiry or unban |
 | `chat_admin_audit` | One row per admin action (unban) |
+| `push_log` | De-duplication log for push notifications (service role only) |
 
 | Function | Role |
 | -------- | ---- |
@@ -543,8 +625,11 @@ Skill Swap uses **OneSignal** for push notifications.
 Notifications can be triggered for events such as:
 
 * 🔄 New Trade Requests
-* ✅ Trade Status Updates
-* 💬 New Chat Messages
+* ✅ Trade Status Updates (accepted, counter offer, rejected, cancelled, completed)
+* 🔁 Trade Change Requests (reschedule, cancellation, early end: created, accepted, declined, countered, withdrawn)
+* 💬 New Chat Messages (normal and trade chats)
+* 📎 Trade Chat Files and Meeting Links
+* ⏳ Trade Chat Closing Soon / Chat Closed
 * 📑 Playlist Purchases
 * 🎓 Playlist Completion
 * ⭐ Feedback / Rating Events
@@ -556,26 +641,177 @@ Notifications can be triggered for events such as:
 ### Notification Architecture
 
 ```text
-Skill Swap Android App
-        ↓
-OneSignal SDK
-        ↓
-OneSignal Platform
-        ↓
-Android Push Service
-        ↓
-User
+Skill Swap Android App  ──(action)──▶  chat-gateway (Supabase Edge Function)
+                                              │
+                                              ▼
+                                   OneSignal REST API (server key)
+                                              │
+                                              ▼
+                                   Android push service (FCM)
+                                              │
+                                              ▼
+                                            User
 ```
 
 OneSignal provides the notification management and delivery layer. Android push delivery uses Firebase Cloud Messaging (FCM) credentials configured through OneSignal.
 
-Server-triggered pushes (e.g. credit adjustments) are sent from Supabase Edge Functions through the OneSignal REST API, targeting the user's **external ID** (their email, lower-cased — the same value the app passes to `OneSignal.login(...)`).
+Server-triggered pushes (chat, trade events, credit adjustments) are sent from Supabase Edge Functions through the OneSignal REST API, targeting the user's **external ID** (their email — the same value the app passes to `OneSignal.login(...)`).
 
 Firebase Cloud Functions are **not required** for the notification architecture.
 
 Official documentation:
 
 https://documentation.onesignal.com/docs/en/android-sdk-setup
+
+---
+
+# 📲 Server-Side Push Notifications (chat-gateway)
+
+All chat and trade pushes are sent by the `chat-gateway` Edge Function. The app never holds a OneSignal REST key and never decides who receives a push.
+
+> **Status:** Implemented in `chat-gateway/index.ts`. The scheduled job is running (`succeeded` in `cron.job_run_details`). End-to-end tests with two devices are pending.
+
+### Why Server-Side
+
+* The previous `send-chat-notification` function had **no user verification**, so any holder of the public anon key could push arbitrary text to any user. It is replaced and should be deleted once most users have updated.
+* A push triggered by the phone can be lost if the app closes or loses connection right after sending.
+* The server can enforce rules (never notify the sender, only notify for real state changes, de-duplicate).
+
+### The `notify()` Helper
+
+| Feature | Behaviour |
+|---|---|
+| Recipient | Always the **other** participant; the sender is never targeted |
+| De-duplication | Each event has a unique `key` inserted into `push_log`; a duplicate key is dropped. On failure the key is deleted so a retry is possible |
+| Collapse | Chat pushes share a `collapse_id` per conversation, so ten quick messages show as one updated notification |
+| In-app list | Optional `inApp` flag writes a document to the Firestore `notifications` collection from the server |
+| Idempotency | OneSignal `idempotency_key` derived from the event key |
+| Failure handling | Never throws; a failed push never rolls back the underlying action |
+| Privacy | Message text is **not** included in pushes (generic body such as "Sent you a message") |
+
+### Events and Triggers
+
+| Event | Trigger | Title / type |
+|---|---|---|
+| Normal chat message | `POST /send` | `chat_message` |
+| Trade text message | `POST /send` (trade chat) | `trade_message` |
+| Trade meeting link | `POST /send` (link detected) | `trade_meeting_link` |
+| Trade file / video | `POST /trade-file/send` | `trade_file` |
+| Change request created / accepted / rejected / countered / withdrawn | `/trade-request/*` | `trade_request_<phase>` |
+| Trade created, accepted, counter, rejected, cancelled, completed | `POST /trade-event/notify` | `trade_<event>` |
+| Chat closing soon / chat closed | Cron tick | `trade_chat_closing`, `trade_chat_closed` |
+| Session reminder (24h / 1h) | Cron tick | `trade_reminder` |
+
+### Trade Event Verification
+
+Trade status changes (accept, counter, reject, cancel, complete) are still written by the phone. The app then calls `POST /trade-event/notify` with `{ tradeId, event }`. The server sends the push only if:
+
+1. The caller is a participant of the trade (and only the requester can trigger `created`).
+2. The trade is **actually** in the matching status in Firestore.
+3. The matching timestamp is within the last 10 minutes.
+4. The event has not already fired (de-duplicated by trade, event and timestamp).
+
+Phase 4 moves these writes to the gateway and removes this verification step.
+
+### Android Behaviour
+
+| Component | Role |
+|---|---|
+| `ActiveChat.kt` | Holds the key of the chat currently on screen (`<conversationId>` or `trade:<tradeId>`) |
+| `ChatActivity.kt`, `TradeChatActivity.kt` | Set `ActiveChat.key` in `onStart()` and clear it in `onStop()` |
+| `MyApp.kt` foreground listener | Suppresses a push whose `chat_key` equals `ActiveChat.key` |
+| `MyApp.kt` click listener | Routes a tap to `UserAppealsActivity`, `ChatActivity`, `TradeChatActivity` or `TradeDetailActivity` based on `type` and `trade_id` |
+| `TradeManager.kt` | `pushTradeEvent(tradeId, event)` calls the gateway after each trade write |
+
+Tapping a push opens the target screen directly, so Back leaves the app.
+
+### Secrets
+
+| Secret | Used for |
+|---|---|
+| `ONESIGNAL_APP_ID` | OneSignal app ID |
+| `TRADE_NOTIFICATION_KEY` | OneSignal REST API key used by `notify()` (falls back to `MY_ONESIGNAL_KEY`) |
+| `MY_ONESIGNAL_KEY` | Original key still used by `sendAppealNotification` and `sendTradeLinkPush` |
+| `ONESIGNAL_AUTH_SCHEME` | Optional; defaults to `Key` |
+| `CRON_SECRET` | Shared secret authorising the scheduled `cron/tick` call |
+
+Secret names are case-sensitive and must match the code exactly. Never place these values in the Android app, in screenshots, or in chat messages.
+
+### Deploy Order
+
+1. Enable the `pg_cron` and `pg_net` extensions (Database → Extensions).
+2. Run the `push_log` SQL (see **SQL Security Files**).
+3. Set the `CRON_SECRET` and `TRADE_NOTIFICATION_KEY` secrets.
+4. Add `queryTradesByStatus` to `firestore.ts`, update `index.ts`, and deploy:
+
+   ```bash
+   supabase functions deploy chat-gateway --no-verify-jwt
+   ```
+
+5. Schedule the cron job (see **Scheduled Jobs**).
+6. Ship the Android app.
+7. After most users have updated, remove the old unauthenticated function:
+
+   ```bash
+   supabase functions delete send-chat-notification
+   ```
+
+   Until then, old app versions send a second push for each normal chat message.
+
+### Test Checklist
+
+1. User A sends a normal message. User B receives one push; A receives none. Ten quick messages leave one updated notification.
+2. Tapping the push opens the correct chat. With B already inside that chat, no push is shown.
+3. A trade text message, a document and a video each push B. A meeting link pushes once.
+4. Trade create, counter, accept, reject, cancel and complete each push the other user once. Calling `trade-event/notify` twice, or with a wrong event, sends nothing.
+5. Reschedule create, accept, reject, counter and withdraw each push the correct user. A duplicate call is dropped.
+6. A trade with its deadline in 30 minutes triggers "closing soon" once. Running the tick twice still produces one push. After the deadline, "closed" arrives once.
+7. A session three hours away produces "about 3 hours". After a reschedule, the new reminder uses the new time.
+8. With push switched off in Settings, no pushes arrive. `cron/tick` without the secret returns `401`.
+
+### Known Limits
+
+* Trade status writes are still performed by the phone until Phase 4.
+* Completion by schedule or by all sessions finishing needs the Phase 4 trigger.
+* `notifications` documents can still be created by any signed-in user. The rule will be tightened after `MeetingReminderWorker` and `TradeManager` stop writing them.
+* The cron tick scans up to 500 open trades every 5 minutes, which is adequate at the current scale.
+
+---
+
+# ⏱️ Scheduled Jobs
+
+| Job | Schedule | Purpose |
+|---|---|---|
+| `chat_maintenance` | Daily | Closes expired temporary chat bans |
+| `push-log-cleanup` | Daily at 03:17 | Deletes `push_log` rows older than 30 days |
+| `trade-tick` | Every 5 minutes | Calls `POST /chat-gateway/cron/tick` to send chat-closing and session-reminder pushes |
+
+### `trade-tick` Setup
+
+Run in the Supabase SQL Editor after deploying the gateway. Replace the placeholder with the exact value of `CRON_SECRET`, **without** angle brackets and **with** the single quotes kept:
+
+```sql
+select cron.schedule('trade-tick', '*/5 * * * *', $$
+  select net.http_post(
+    url := 'https://ghrxltlstncjcizyyqfo.supabase.co/functions/v1/chat-gateway/cron/tick',
+    headers := jsonb_build_object('Content-Type','application/json','x-cron-secret','YOUR_CRON_SECRET'),
+    body := '{}'::jsonb);
+$$);
+```
+
+Running `cron.schedule` again with the same job name **updates** the existing job. Do not commit the SQL containing the real secret to the repository.
+
+### Verification
+
+```sql
+select jobid, jobname, schedule from cron.job;
+select status, return_message from cron.job_run_details order by start_time desc limit 5;
+select status_code, created from net._http_response order by created desc limit 5;
+```
+
+`succeeded` only means the request was sent. A status code of `200` in `net._http_response` (or in the gateway logs) confirms the secret matched. A `401` means the secret in the SQL differs from `CRON_SECRET`.
+
+To stop the job: `select cron.unschedule('trade-tick');`
 
 ---
 
@@ -888,13 +1124,14 @@ The edge function uses a service account, which bypasses security rules, so the 
 | **Cloud Firestore** | Application data & real-time chat |
 | **Firebase Realtime Database** | Real-time data |
 | **Firebase Storage** | File / media storage |
-| **WorkManager** | Scheduled meeting reminders |
+| **WorkManager** | Local meeting reminders |
 | **OneSignal** | Push notifications (app SDK + server REST API) |
 | **Google Sign-In** | Google authentication |
 | **Google Places** | Location functionality |
 | **Supabase** | Authentication, PostgreSQL backend & security features |
-| **Supabase Edge Functions** | `chat-gateway` (moderation, bans, encryption) and `admin-credits` (credit management) |
-| **Firestore REST API** | Used by `admin-credits` (service-account auth) |
+| **Supabase Edge Functions** | `chat-gateway` (moderation, bans, encryption, trade requests, push notifications) and `admin-credits` (credit management) |
+| **pg_cron / pg_net** | Scheduled jobs and HTTP calls from the database |
+| **Firestore REST API** | Used by the edge functions (service-account auth) |
 | **jose** | Firebase ID-token verification in edge functions |
 | **Ktor** | Networking |
 | **Kotlin Serialization** | JSON serialization |
@@ -922,7 +1159,9 @@ Skill Swap
 │   ├── PostgreSQL
 │   ├── Security Functions
 │   ├── Chat Moderation (bans, warnings, appeals, audit)
-│   ├── Edge Function: chat-gateway
+│   ├── Push de-duplication (push_log)
+│   ├── Scheduled jobs (pg_cron + pg_net)
+│   ├── Edge Function: chat-gateway    (chat, moderation, trade requests, push notifications, cron tick)
 │   ├── Edge Function: admin-credits   (credits, packages, notifications)
 │   └── Storage
 │
@@ -936,7 +1175,7 @@ Firebase is used for Authentication, Cloud Firestore, Realtime Database, Firebas
 
 ## 🟢 Supabase
 
-Supabase Auth handles email/password authentication, while PostgreSQL hosts custom security functions and chat moderation state. The `chat-gateway` edge function is the only path for sending chat messages. The `admin-credits` edge function is the only path for admin credit and package changes.
+Supabase Auth handles email/password authentication, while PostgreSQL hosts custom security functions and chat moderation state. The `chat-gateway` edge function is the only path for sending chat messages, for post-acceptance trade schedule changes, and for chat and trade push notifications. The `admin-credits` edge function is the only path for admin credit and package changes.
 
 ```text
 SupabaseClient.kt
@@ -947,7 +1186,7 @@ AdminCreditApi.kt
 
 ## 🔔 OneSignal
 
-OneSignal manages push notifications, notification targeting, user identification, notification data, and notification management. Edge functions call its REST API with a key stored in Supabase secrets.
+OneSignal manages push notifications, notification targeting, user identification, notification data, and notification management. Edge functions call its REST API with keys stored in Supabase secrets.
 
 ---
 
@@ -971,7 +1210,7 @@ skill-swap/
 │   │       │   ├── Appeals/
 │   │       │   ├── Videos/
 │   │       │   ├── Feedback/
-│   │       │   ├── Notifications/
+│   │       │   ├── Notifications/    (MyApp, ActiveChat, reminders)
 │   │       │   ├── Supabase/
 │   │       │   ├── Utils/
 │   │       │   └── Other Components
@@ -1014,6 +1253,7 @@ trades
 chats
 reports
 appeals
+notifications
 demoTransactions
 creditPackages
 creditAdjustments
@@ -1027,6 +1267,26 @@ chats
 └── {conversationId}
     └── messages
         └── {messageId}
+```
+
+### Trade Data
+
+```text
+trades
+└── {tradeId}
+    ├── requesterId, receiverId, status
+    ├── sessions / counterSessions / finalizedSessions
+    ├── finalizedSchedule, chatClosingDeadline
+    ├── messages
+    │   └── {messageId}
+    └── requests
+        └── {requestId}      (change requests; server-written only)
+```
+
+### Notification Data
+
+```text
+notifications/{id}   userId, title, message, type, tradeId, timestamp, read
 ```
 
 ### Appeal Data
@@ -1057,7 +1317,7 @@ adminActivityLogs/{logId}       adminId, adminEmail, action, targetUserId, amoun
 users/{uid}.credits             current balance
 ```
 
-Moderation data (warnings, stages, bans, audit) lives in Supabase Postgres — see **Chat Moderation** above. Resolved appeal events are also tracked in `chat_events` (`pending` → `appealed` → `overturned` / `confirmed`).
+Moderation data (warnings, stages, bans, audit) lives in Supabase Postgres — see **Chat Moderation** above. Resolved appeal events are also tracked in `chat_events` (`pending` → `appealed` → `overturned` / `confirmed`). Push de-duplication keys live in `push_log`.
 
 ---
 
@@ -1074,22 +1334,22 @@ Find a User
       ↓
 Select Resource to Offer & Propose Schedule
       ↓
-Create Trade
+Create Trade  ──▶ push to receiver
       ↓
-Accepted / Rejected / Counter-Scheduled
+Accepted / Rejected / Counter-Scheduled  ──▶ push to the other user
       │
       └── Accepted → Schedule Finalized
             ↓
-          Chat (moderated: warnings → 24h → 48h → permanent ban)
+          Chat (moderated: warnings → 24h → 48h → permanent ban) ──▶ message pushes
             ↓
-      Meeting Reminders (24h / 1h)
+      Reschedule / Cancel / End Early (mutual approval) ──▶ request pushes
             ↓
-      Complete Trade
+      Reminders (24h / 1h) and chat-closing alerts (server cron)
+            ↓
+      Complete Trade ──▶ push to the other user
             ↓
       Rating & Feedback
 ```
-
-OneSignal notifications operate independently throughout relevant application events.
 
 **Ban path:**
 
@@ -1158,7 +1418,7 @@ Configure Google Sign-In through Firebase Authentication and ensure the required
 
 ## 5. Configure Supabase
 
-Create a Supabase project and configure Supabase Auth, email/password authentication, PostgreSQL security functions, and required storage. Run the SQL scripts from the `sql/` directory in the **Supabase SQL Editor**. For chat moderation, also run `supabase/migrations/001_chat_moderation.sql` and `002_chat_bans.sql`, then deploy `chat-gateway` (see **Setup Summary** under Chat Moderation) and `admin-credits` (see **Admin Credit Management → Setup**).
+Create a Supabase project and configure Supabase Auth, email/password authentication, PostgreSQL security functions, and required storage. Run the SQL scripts from the `sql/` directory in the **Supabase SQL Editor**. For chat moderation, also run `supabase/migrations/001_chat_moderation.sql` and `002_chat_bans.sql`, then deploy `chat-gateway` (see **Setup Summary** under Chat Moderation) and `admin-credits` (see **Admin Credit Management → Setup**). For push notifications, follow **Server-Side Push Notifications → Deploy Order**.
 
 ## 6. Configure OneSignal
 
@@ -1179,7 +1439,7 @@ Build → Make Project
 Run → Run 'app'
 ```
 
-> ⚠️ **Note:** The trade/resource feature set was added in a large single commit (5,036 additions, 567 deletions) touching many Kotlin files and layouts. Run a full Gradle build and manually test the trade, resource-upload, reminder, and appeal flows after pulling these changes.
+> ⚠️ **Note:** The trade/resource feature set was added in a large single commit (5,036 additions, 567 deletions) touching many Kotlin files and layouts. Run a full Gradle build and manually test the trade, resource-upload, reminder, push-notification and appeal flows after pulling these changes.
 
 ---
 
@@ -1192,7 +1452,11 @@ Set in **Supabase → Edge Functions → Secrets**.
 | `FIREBASE_PROJECT_ID` | `chat-gateway`, `admin-credits` | Firebase project / token audience |
 | `FIREBASE_SERVICE_ACCOUNT` | `chat-gateway`, `admin-credits` | Service-account JSON for Firestore access |
 | `CHAT_MASTER_KEY` | `chat-gateway` | AES-256-GCM chat encryption key (back it up) |
-| `ONESIGNAL_APP_ID` | `admin-credits` | OneSignal app ID |
+| `ONESIGNAL_APP_ID` | `chat-gateway`, `admin-credits` | OneSignal app ID |
+| `TRADE_NOTIFICATION_KEY` | `chat-gateway` | OneSignal REST API key for chat and trade pushes |
+| `MY_ONESIGNAL_KEY` | `chat-gateway` | OneSignal REST API key for appeal and meeting-link pushes (fallback for the above) |
+| `ONESIGNAL_AUTH_SCHEME` | `chat-gateway` | Optional authorization scheme (default `Key`) |
+| `CRON_SECRET` | `chat-gateway` | Authorises the scheduled `cron/tick` request |
 | `admin_payment` | `admin-credits` | OneSignal REST API key (server pushes) |
 | `DEMO_MODE_ENABLED` | purchase function | Enables the simulated payment flow |
 
@@ -1219,6 +1483,11 @@ Edge functions that verify Firebase tokens themselves must be deployed with **Ve
 | **Server-Side Credit Changes** | Balances change only via `admin-credits`: Firebase token verified, admin checked server-side, amounts and reasons validated, no negative balances |
 | **Credit Audit Trail** | Every adjustment stored in `creditAdjustments` + `adminActivityLogs`; clients cannot write to either |
 | **Idempotent Credit Operations** | `requestId` prevents double-applied adjustments and duplicate notifications |
+| **Server-Side Push Notifications** | Pushes are sent only by `chat-gateway` after verifying the caller; the sender is never targeted; message text is never placed in a push |
+| **Push De-duplication** | Unique event keys in `push_log` and OneSignal idempotency keys prevent duplicate pushes |
+| **Cron Endpoint Protection** | `cron/tick` requires the `x-cron-secret` header; otherwise returns `401` |
+| **Mutual-Approval Schedule Changes** | After acceptance, schedule, deadline and cancellation fields are writable only by the gateway; the `requests` subcollection is never client-writable |
+| **No Secrets in the App** | OneSignal REST keys and the cron secret exist only in Supabase secrets |
 
 ### Account Lockout
 
@@ -1243,7 +1512,8 @@ sql/
 
 supabase/migrations/
 ├── 001_chat_moderation.sql
-└── 002_chat_bans.sql
+├── 002_chat_bans.sql
+└── 003_push_log.sql            (suggested name for the push_log script below)
 ```
 
 | SQL File | Purpose |
@@ -1254,6 +1524,25 @@ supabase/migrations/
 | `verification_queries.sql` | Security verification queries |
 | `001_chat_moderation.sql` | Chat warnings, events, review queue |
 | `002_chat_bans.sql` | 3-stage ban escalation, ban history, admin unban & audit |
+| `003_push_log.sql` | Push de-duplication table and daily clean-up job |
+
+### `push_log` Script
+
+Requires the `pg_cron` extension. The table has no policies, so only the service role can use it.
+
+```sql
+create table if not exists public.push_log (
+  key text primary key,
+  to_email text not null,
+  type text not null,
+  created_at timestamptz not null default now()
+);
+alter table public.push_log enable row level security;
+create index if not exists push_log_created_idx on public.push_log (created_at);
+
+select cron.schedule('push-log-cleanup', '17 3 * * *',
+  $$ delete from public.push_log where created_at < now() - interval '30 days' $$);
+```
 
 ---
 
@@ -1263,8 +1552,9 @@ supabase/migrations/
 * Do not commit service-account credentials.
 * Configure proper Firebase Security Rules.
 * Configure appropriate Supabase Row Level Security (RLS).
-* Keep production secrets (including `CHAT_MASTER_KEY`) outside the Git repository.
+* Keep production secrets (including `CHAT_MASTER_KEY` and `CRON_SECRET`) outside the Git repository.
 * Never place OneSignal REST/API keys inside the Android application.
+* Do not paste secrets into chat messages, screenshots or SQL files that are committed. If a secret is exposed, generate a new value, update the Supabase secret, and re-run the scheduling SQL with the new value.
 * Do not store passwords in plaintext.
 
 ---
@@ -1277,7 +1567,17 @@ supabase/migrations/
 | Deduct added credits / package edits failed | App/server field mismatch. App sends `targetUid` + `direction` and package `id`; the function accepts these |
 | `Invalid JWT` / `401` from the function | Turn **Verify JWT OFF** (`--no-verify-jwt`); the function checks the Firebase token itself |
 | `403 Admins only` | `users/{uid}.userType` must equal `"admin"` |
-| Push not received | Logs show `onesignal: failed 401/403` → wrong REST key in `admin_payment`; "no subscribed users" → the user must call `OneSignal.login(email.lowercase())` and allow notifications |
+| Push not received | Logs show `onesignal push failed: 401/403` → wrong REST key or wrong secret name (`TRADE_NOTIFICATION_KEY`, `admin_payment`); no log lines → new gateway code not deployed or the message did not pass through the gateway; "no subscribed users" → the user must call `OneSignal.login(email)` and allow notifications (Android 13+ asks at first launch) |
+| `notify failed` in gateway logs | Missing `push_log` table, missing `ONESIGNAL_APP_ID`, or a Firestore error. Check each in turn |
+| Cron job returns `401` | The secret in the scheduling SQL differs from `CRON_SECRET`. Common causes: placeholder text left in the SQL, or `<` `>` characters kept around the value. Re-run the schedule SQL with the exact value (no angle brackets, single quotes kept) |
+| Duplicate cron jobs | `cron.schedule` with the same name updates the job. If extra rows exist in `cron.job`, remove them with `select cron.unschedule(<jobid>);` |
+| Cron shows `succeeded` but nothing is sent | `succeeded` only means the HTTP request was sent. Check the gateway logs for a `cron/tick` request with status `200`, and `net._http_response` for the status code |
+| Gateway deploy fails with a TypeScript error | `queryTradesByStatus` missing from `firestore.ts` or not imported in `index.ts` |
+| Two pushes for one chat message | An old app version still calls `send-chat-notification`. Delete that function after most users update |
+| Two reminders for one session | WorkManager reminders and server reminders both active. Make `MeetingReminderScheduler.scheduleForTrade` return immediately |
+| Notification appears while viewing the same chat | `ActiveChat.key` not set in `onStart()` or not matching the push `chat_key` |
+| Cancel button stops working on an accepted trade | Expected after the new Firestore rules; use the cancel **request** flow (Android UI pending) |
+| Unit test: `Unresolved reference 'editMessageForbidden'` | The function was removed when trade chat moved to the gateway. Delete the obsolete test |
 | `google_auth` / Firestore `403` | Give the service account the **Cloud Datastore User** role and check `FIREBASE_SERVICE_ACCOUNT` / `FIREBASE_PROJECT_ID` |
 | Admin adjustments count in purchase totals | Adjustments are stored in `demoTransactions` so the user sees them in history. Move them to the `transactions` collection if you want them excluded |
 | Credit screen crashes after removing the dashboard credit card | Also remove `setupCreditSection()`, the `creditTxnHandle` field and its `remove()` call, or the code reads missing views |
@@ -1286,7 +1586,22 @@ supabase/migrations/
 
 # 🧪 Testing
 
-The project includes Android testing configuration using JUnit, AndroidX JUnit, and Espresso, run through Android Studio's built-in unit and instrumentation testing tools. See **Test Recipe** under Chat Moderation for the ban-escalation walkthrough and **Test Checklist** under Admin Credit Management for the credit flows.
+The project includes Android testing configuration using JUnit, AndroidX JUnit, and Espresso, run through Android Studio's built-in unit and instrumentation testing tools. See **Test Recipe** under Chat Moderation for the ban-escalation walkthrough, **Test Checklist** under Admin Credit Management for the credit flows, and **Test Checklist** under Server-Side Push Notifications for the push flows.
+
+### Trade Change Request Tests (run after deploying the gateway)
+
+1. A creates a reschedule request; the original session is unchanged.
+2. B accepts; the session moves and `chatClosingDeadline` changes.
+3. B counters; the old request is `countered` and a new pending request exists for A.
+4. A third user calling respond receives `403`; A accepting their own request receives `403`.
+5. Accepting the same request twice returns `duplicate`.
+6. A reschedule that overlaps another session returns `409 overlap`; one that conflicts with another trade returns `409 schedule-conflict`.
+7. Cancelling one of three sessions keeps the trade active; cancelling all sessions keeps the trade active with the chat open.
+8. A trade cancellation requires approval; rejecting keeps the trade active.
+9. A direct client write to `finalizedSessions`, or to `status: cancelled` on an accepted trade, is denied.
+10. A legacy single-session trade accepts a reschedule correctly.
+
+**Test status:** not yet run end to end.
 
 ---
 
@@ -1327,8 +1642,10 @@ Trade.kt
 TradeStatus.kt
 TradeValidator.kt
 TradeManager.kt
+TradeChatManager.kt
 TradeRequestActivity.kt
 TradeDetailActivity.kt
+TradeChatActivity.kt
 MyTradesActivity.kt
 ActiveTradesFragment.kt
 CompletedTradesFragment.kt
@@ -1337,6 +1654,8 @@ CompletedTradesFragment.kt
 ## Reminders & Notifications
 
 ```text
+MyApp.kt                      (OneSignal init, tap routing, foreground suppression)
+ActiveChat.kt                 (chat currently on screen)
 MeetingReminderScheduler.kt
 MeetingReminderWorker.kt
 ```
@@ -1420,6 +1739,18 @@ supabase/functions/chat-gateway/   (index.ts, auth.ts, crypto.ts, firestore.ts, 
 supabase/functions/admin-credits/  (index.ts, auth.ts, firestore.ts, onesignal.ts)
 ```
 
+### `chat-gateway` Routes
+
+```text
+POST /send  /key  /status  /appeal  /report  /resolve
+POST /admin/list-banned  /admin/unban  /admin/appeals  /admin/appeal-detail  /admin/appeal-decide
+POST /recovery/*  /appeal/mine
+POST /trade-file/*  /trade-chat/*
+POST /trade-request/create  /trade-request/respond  /trade-request/withdraw
+POST /trade-event/notify
+POST /cron/tick                (requires x-cron-secret header)
+```
+
 ## SQL
 
 ```text
@@ -1429,7 +1760,24 @@ password_reset_otps.sql
 verification_queries.sql
 001_chat_moderation.sql
 002_chat_bans.sql
+003_push_log.sql
 ```
+
+---
+
+# 🗺️ Development Roadmap (Trade Lifecycle & Notifications)
+
+| Item | Status |
+|---|---|
+| Backend chat expiry (Phase 1) | Written; testing pending |
+| Secure uploads, private storage, file deletion, read-only mode (Phase 2) | Written; testing pending |
+| Trade change requests: gateway routes and Firestore rules (Phase 3, Step A) | Written; testing pending |
+| Trade change requests: Android UI and XML (Phase 3, Step B) | Not started |
+| Reminders for every session, rescheduling-aware | Server cron written; WorkManager scheduler to be disabled |
+| Server-side push notifications for chat, trade events, requests, files, reminders (Phase 5) | Implemented; two-device testing pending |
+| Server-side accept, automatic completion, points transfer (Phase 4) | Not started |
+| Active / Completed categorisation update (Phase 4) | Not started |
+| End-to-end, security and regression tests (Phase 6) | Not started |
 
 ---
 
@@ -1445,12 +1793,13 @@ verification_queries.sql
 
 4. **Playlist Completion Reward** – After successfully completing **2 entire playlists**, award the user a **500-point reward/discount** that can be used for future learning or trade activities.
 
-5. **Notifications**
+5. **Notifications** – Server-side pushes for trade requests, status changes, files, reminders and chat expiry are implemented (see **Server-Side Push Notifications**). Remaining: completion pushes for automatic trade completion (Phase 4), a tap in the in-app notification list that opens the related trade, and a back stack that returns to Home from a push.
 
-   * **New Trade Requests** – Notify users when they receive a new trade request.
-   * **Meeting Reminders** – Send scheduled trade/meeting reminders to both users before the meeting.
+6. **Tighten Firestore Rules** – `users` is currently readable by anyone (`allow read: if true`) and any signed-in user can raise another user's `credits`. Restrict reads and move peer credit transfers to a server function. Also restrict creation of `notifications` documents once all writers are server-side.
 
-6. **Tighten Firestore Rules** – `users` is currently readable by anyone (`allow read: if true`) and any signed-in user can raise another user's `credits`. Restrict reads and move peer credit transfers to a server function.
+7. **Server-Side Trade Lifecycle** – Move trade accept, counter, cancel, completion and points transfer from the phone to the gateway.
+
+8. **Trade Change Request Screens** – Build the session actions sheet, pending-requests card and request row layout in `TradeDetailActivity`.
 
 ## 🟡 Low Priority
 
@@ -1468,13 +1817,15 @@ verification_queries.sql
 
 7. **Real Payment Gateway** – Replace the simulated checkout with Razorpay or similar.
 
+8. **Readable Cancelled Trade Chat** – Keep the chat of a trade cancelled after acceptance readable (read-only).
+
 ---
 
 # 📸 Screenshots
 
 Add screenshots of the application inside the `screenshots/` directory.
 
-Recommended screenshots: Login, Home, Explore Skills, Skill Details, Add Resource, Create Trade, My Trades (5 tabs), Trade Detail, Chat, Chat Ban Dialog, Admin Banned Users, User Appeals, Admin Appeals, Admin Credit Management (User Credits tab), Profile, Videos, Settings, Language Selection, Dark Mode.
+Recommended screenshots: Login, Home, Explore Skills, Skill Details, Add Resource, Create Trade, My Trades (5 tabs), Trade Detail, Trade Chat, Chat, Chat Ban Dialog, Push Notification, Admin Banned Users, User Appeals, Admin Appeals, Admin Credit Management (User Credits tab), Profile, Videos, Settings, Language Selection, Dark Mode.
 
 ```markdown
 ## 📸 Screenshots
