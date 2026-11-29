@@ -293,6 +293,9 @@
             android:name=".PointsTransactionsActivity"
             android:exported="false" />
 
+        <activity
+            android:name=".ScheduleActivity"
+            android:exported="false" />
     </application>
 
 </manifest>

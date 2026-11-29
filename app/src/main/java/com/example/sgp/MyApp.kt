@@ -43,7 +43,11 @@ class MyApp : Application() {
             override fun onClick(event: INotificationClickEvent) {
                 val data = event.notification.additionalData ?: return
                 val ctx = applicationContext
-                val tradeId = data.optString("trade_id")
+
+                // CHANGED: Handle both snake_case (from existing notifications)
+                // and camelCase (from the new Supabase sync-all-reminders function)
+                val tradeId = data.optString("trade_id").ifBlank { data.optString("tradeId") }
+
                 val intent = when (data.optString("type")) {
                     "appeal_approved", "appeal_rejected" ->
                         Intent(ctx, UserAppealsActivity::class.java)
@@ -61,6 +65,13 @@ class MyApp : Application() {
                         if (tradeId.isNotBlank()) {
                             Intent(ctx, TradeChatActivity::class.java)
                                 .putExtra(TradeChatActivity.EXTRA_TRADE_ID, tradeId)
+                        } else null
+
+                    // ADDED: Handle the new scheduled session reminder from Supabase
+                    "session_reminder" ->
+                        if (tradeId.isNotBlank()) {
+                            Intent(ctx, TradeDetailActivity::class.java)
+                                .putExtra("tradeId", tradeId)
                         } else null
 
                     else ->

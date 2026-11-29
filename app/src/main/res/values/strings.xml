@@ -260,4 +260,13 @@
     <string name="payment_failed">Payment failed. Please try again.</string>
     <string name="not_enough_credits_buy">Not enough credits — Buy Credits</string>
 
+
+
+    <string name="nav_schedule">My Schedule</string>
+    <string name="schedule_title">My Schedule</string>
+    <string name="no_upcoming_sessions">No upcoming sessions</string>
+    <string name="calendar">Calendar</string>
+
+
+
 </resources>

@@ -30,9 +30,9 @@
     <group android:checkableBehavior="none">
 
         <item
-            android:id="@+id/nav_favorites"
-            android:icon="@drawable/baseline_favorite_24"
-            android:title="@string/nav_favorites" />
+            android:id="@+id/nav_schedule"
+            android:icon="@drawable/outline_calendar_month_24"
+            android:title="@string/nav_schedule" />
 
         <item
             android:id="@+id/nav_points"

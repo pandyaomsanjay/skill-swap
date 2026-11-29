@@ -824,10 +824,9 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
                 setTextColor(textSecondary)
             }
 
+            // CHANGED: Now opens the specific Trade Details screen instead of the general MyTrades list
             card.setOnClickListener {
-                val tradeIntent = Intent(this, MyTradesActivity::class.java)
-                tradeIntent.putExtra("tradeId", swap.id)
-                startActivity(tradeIntent)
+                TradeDetailActivity.start(this, swap.id)
             }
 
             container.addView(card)
@@ -872,8 +871,8 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
                 startActivity(Intent(this, ChatListActivity::class.java))
             }
 
-            R.id.nav_favorites -> {
-                // Coming soon - remain on Home
+            R.id.nav_schedule -> {
+                startActivity(Intent(this, ScheduleActivity::class.java))
             }
 
             R.id.nav_points -> {

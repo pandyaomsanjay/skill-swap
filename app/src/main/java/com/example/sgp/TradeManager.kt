@@ -93,29 +93,6 @@ object TradeManager {
             }
         }
 
-        val existing = db.collection("trades")
-            .whereEqualTo("requesterId", trade.requesterId)
-            .whereEqualTo("receiverId", trade.receiverId)
-            .whereEqualTo("requestedResourceId", trade.requestedResourceId)
-            .whereIn(
-                "status",
-                listOf(
-                    TradeStatus.PENDING.value,
-                    TradeStatus.COUNTER_PROPOSED.value,
-                    TradeStatus.ACCEPTED.value,
-                    TradeStatus.SCHEDULE_FINALIZED.value
-                )
-            )
-            .limit(1)
-            .get()
-            .await()
-
-        if (!existing.isEmpty) {
-            throw IllegalStateException(
-                "You already have an active trade request for this resource with this user"
-            )
-        }
-
         val docRef = db.collection("trades").document()
         val now = System.currentTimeMillis()
 
