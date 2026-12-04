@@ -1,5 +1,6 @@
 package com.example.sgp
 
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
@@ -9,6 +10,7 @@ object PlaylistManager {
     private const val REWARD_POINTS = 500
     private val db = FirebaseFirestore.getInstance()
 
+    private const val COLLECTION_SKILLS            = "skills"
     private const val COLLECTION_PURCHASED_PLAYLISTS = "purchasedPlaylists"
     private const val COLLECTION_PURCHASED_VIDEOS    = "purchasedPlaylistVideos"
 
@@ -213,7 +215,7 @@ object PlaylistManager {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // FULL PLAYLIST PURCHASE (existing — unchanged)
+    // FULL PLAYLIST PURCHASE
     // ═════════════════════════════════════════════════════════════
 
     fun hasPurchased(uid: String, playlistId: String, onResult: (Boolean) -> Unit) {
@@ -243,30 +245,44 @@ object PlaylistManager {
 
         val userRef = db.collection("users").document(uid)
         val purchaseRef = userRef.collection(COLLECTION_PURCHASED_PLAYLISTS).document(playlistId)
-        val skillRef = db.collection("skills").document(playlistId)
+        val skillRef = db.collection(COLLECTION_SKILLS).document(playlistId)
 
         db.runTransaction { transaction ->
+            // Refuse if already owned
             val purchaseSnap = transaction.get(purchaseRef)
             if (purchaseSnap.exists()) {
                 throw IllegalStateException("Already purchased")
             }
 
+            // NEW: verify the price against the server-authoritative value
+            // on the skill document — prevents underpayment via modified clients.
+            val skillSnap = transaction.get(skillRef)
+            if (!skillSnap.exists()) {
+                throw IllegalStateException("Playlist no longer available")
+            }
+            val realPrice = (skillSnap.get("credits") as? Number)?.toInt() ?: price
+            if (realPrice <= 0) {
+                throw IllegalStateException("This playlist is free")
+            }
+            if (price != realPrice) {
+                throw IllegalStateException("The price has changed. Please refresh and try again.")
+            }
+
+            // Balance check
             val userSnap = transaction.get(userRef)
             val credits = userSnap.getLong("credits")?.toInt() ?: 0
-            if (credits < price) {
+            if (credits < realPrice) {
                 throw IllegalStateException("Insufficient credits")
             }
 
-            transaction.update(userRef, "credits", credits - price)
-
-            val purchaseData = mapOf(
+            // Atomic writes
+            transaction.update(userRef, "credits", credits - realPrice)
+            transaction.set(purchaseRef, mapOf(
                 "purchasedAt" to System.currentTimeMillis(),
-                "creditsPaid" to price,
+                "creditsPaid" to realPrice,
                 "purchaseType" to "FULL_PLAYLIST",
                 "status" to "active"
-            )
-            transaction.set(purchaseRef, purchaseData)
-
+            ))
             transaction.update(skillRef, "accessCount", FieldValue.increment(1))
         }.addOnSuccessListener {
             notifyPlaylistPurchased(uid, playlistTitle)
@@ -277,8 +293,37 @@ object PlaylistManager {
     }
 
     // ═════════════════════════════════════════════════════════════
-    // INDIVIDUAL VIDEO PURCHASE (new)
+    // INDIVIDUAL VIDEO PURCHASE
     // ═════════════════════════════════════════════════════════════
+
+    /**
+     * Resolves the server-authoritative price for a specific video or demo.
+     * Order of preference:
+     *   1. 'demo'       → demoVideoCredits on the skill doc
+     *   2. videoPrices  → map[vid] on the skill doc (new skills)
+     *   3. videos[]     → nested credits field (legacy docs)
+     * Returns null if no price can be determined (legacy doc with no price
+     * at all, in which case the caller's price is trusted — this only
+     * affects pre-migration docs).
+     */
+    private fun resolveServerPrice(skillSnap: DocumentSnapshot, videoId: String): Int? {
+        if (videoId == "demo") {
+            return (skillSnap.get("demoVideoCredits") as? Number)?.toInt() ?: 0
+        }
+        @Suppress("UNCHECKED_CAST")
+        val prices = skillSnap.get("videoPrices") as? Map<*, *>
+        (prices?.get(videoId) as? Number)?.toInt()?.let { return it }
+
+        // Legacy fallback — read from the nested videos array
+        @Suppress("UNCHECKED_CAST")
+        val videos = skillSnap.get("videos") as? List<*>
+        videos?.forEach { v ->
+            if (v is Map<*, *> && v["id"] == videoId) {
+                return (v["credits"] as? Number)?.toInt()
+            }
+        }
+        return null
+    }
 
     /** Checks whether the user has individually purchased a specific video. */
     fun hasPurchasedVideo(
@@ -323,17 +368,34 @@ object PlaylistManager {
                     .toSet()
                 onResult(owned)
             }
-            .addOnFailureListener { onResult(emptySet()) }
+            .addOnFailureListener {
+                // Log so index / permission problems are visible instead of
+                // silently returning "not purchased" to the UI.
+                android.util.Log.e(
+                    "PlaylistManager",
+                    "getOwnedVideoIds failed for uid=$uid playlistId=$playlistId",
+                    it
+                )
+                onResult(emptySet())
+            }
     }
 
     /**
      * Atomically deducts credits and records an individual video purchase.
-     * Throws (rolling back the transaction) if:
-     *   • the video is already purchased
-     *   • the user has insufficient credits
      *
-     * Ledger/transaction-history writes and UI refresh are the caller's
-     * responsibility (matches the existing purchasePlaylist contract).
+     * NEW in this version:
+     *  • Refuses if the user already owns the full playlist (spec §3).
+     *  • Verifies [price] against the server-authoritative price stored on
+     *    the skill doc (videoPrices map, or demoVideoCredits for the demo)
+     *    — prevents underpayment via modified clients (spec §7).
+     *  • Falls back to the nested videos[] array for pre-migration docs.
+     *
+     * Throws (rolling back the transaction) if:
+     *   • the video/demo is already purchased
+     *   • the user owns the full playlist
+     *   • the video/demo price is zero or unavailable
+     *   • the passed-in price doesn't match the server price
+     *   • the user has insufficient credits
      */
     fun purchaseVideo(
         uid: String,
@@ -352,35 +414,58 @@ object PlaylistManager {
         val userRef = db.collection("users").document(uid)
         val purchaseRef = userRef.collection(COLLECTION_PURCHASED_VIDEOS)
             .document(videoPurchaseDocId(playlistId, videoId))
+        val fullPlaylistRef = userRef.collection(COLLECTION_PURCHASED_PLAYLISTS)
+            .document(playlistId)
+        val skillRef = db.collection(COLLECTION_SKILLS).document(playlistId)
 
         db.runTransaction { transaction ->
             // ─── ALL READS FIRST ────────────────────────────────────
+
+            // NEW: refuse if user already owns the full playlist
+            val fullPlaylistSnap = transaction.get(fullPlaylistRef)
+            if (fullPlaylistSnap.exists()) {
+                throw IllegalStateException("You already own this playlist")
+            }
+
+            // Refuse if already purchased
             val purchaseSnap = transaction.get(purchaseRef)
             if (purchaseSnap.exists()) {
                 throw IllegalStateException("Already purchased")
             }
 
+            // NEW: verify the price against the server-authoritative value
+            val skillSnap = transaction.get(skillRef)
+            if (!skillSnap.exists()) {
+                throw IllegalStateException("Content no longer available")
+            }
+            val realPrice = resolveServerPrice(skillSnap, videoId) ?: price
+            if (realPrice <= 0) {
+                throw IllegalStateException("This content is free")
+            }
+            if (price != realPrice) {
+                throw IllegalStateException("The price has changed. Please refresh and try again.")
+            }
+
+            // Balance check
             val userSnap = transaction.get(userRef)
             val credits = userSnap.getLong("credits")?.toInt() ?: 0
-            if (credits < price) {
+            if (credits < realPrice) {
                 throw IllegalStateException("Insufficient credits")
             }
 
-            // ─── ALL WRITES AFTER ───────────────────────────────────
-            transaction.update(userRef, "credits", credits - price)
+            // ─── ALL WRITES AFTER ALL READS ────────────────────────
+            transaction.update(userRef, "credits", credits - realPrice)
 
             transaction.set(purchaseRef, mapOf(
                 "playlistId" to playlistId,
                 "videoId" to videoId,
                 "videoTitle" to videoTitle,
                 "purchaseType" to "INDIVIDUAL_VIDEO",
-                "creditsPaid" to price,
+                "creditsPaid" to realPrice,
                 "purchasedAt" to System.currentTimeMillis(),
                 "status" to "active"
             ))
         }.addOnSuccessListener {
-            // No rewardCount / accessCount increments here on purpose —
-            // those track full playlist ownership, not individual videos.
             onSuccess()
         }.addOnFailureListener { e ->
             onFailure(e)

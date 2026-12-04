@@ -38,19 +38,12 @@ open class PlaylistActivity : BaseActivity() {
     private lateinit var playlist: Skill
     private var currentUserEmail: String? = null
     private var currentUserCredits: Int = 0
-    private var hasAccess = false          // full playlist access (owner/admin/purchased)
+    private var hasAccess = false
     private var isAdmin = false
     private var isOwner = false
     private var uid: String? = null
 
-    // Individual video ownership state
     private val ownedVideoIds: MutableSet<String> = mutableSetOf()
-
-    // NEW: prevents a second purchase (full-playlist OR video) from firing
-    // while one is already in flight. Without this, rapid taps on different
-    // Buy buttons during the network round-trip could queue multiple
-    // purchase dialogs (each would fail with "Already purchased", but the
-    // UX would be confusing).
     private var purchaseInProgress: Boolean = false
 
     private var completedVideoIds: Set<String> = emptySet()
@@ -122,7 +115,6 @@ open class PlaylistActivity : BaseActivity() {
         "Copyright or Intellectual Property Violation"
     )
 
-    // Feedback
     private var selectedFeedbackRating = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -202,9 +194,6 @@ open class PlaylistActivity : BaseActivity() {
         }
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // THEME
-    // ─────────────────────────────────────────────────────────────
     private fun applyTheme(isDark: Boolean) {
         isDarkModeEnabled = isDark
 
@@ -336,23 +325,18 @@ open class PlaylistActivity : BaseActivity() {
     // ═════════════════════════════════════════════════════════════
 
     private fun checkAccess() {
-        Log.d("PlaylistActivity", "=== checkAccess START ===")
-
         val firebaseUser = FirebaseAuth.getInstance().currentUser
 
         if (firebaseUser != null) {
             currentUserEmail = firebaseUser.email
             uid = firebaseUser.uid
-            Log.d("PlaylistActivity", "✅ User found: ${firebaseUser.email}, uid: ${firebaseUser.uid}")
             continueAccessCheckAfterIdentityResolved()
         } else {
-            Log.d("PlaylistActivity", "❌ No Firebase user found")
             showLoggedOutState()
         }
     }
 
     private fun showLoggedOutState() {
-        Log.d("PlaylistActivity", "=== showLoggedOutState ===")
         btnAccessPlaylist.text = "Log in to Access"
         btnAccessPlaylist.isEnabled = true
         btnAccessPlaylist.setOnClickListener {
@@ -361,11 +345,8 @@ open class PlaylistActivity : BaseActivity() {
     }
 
     private fun continueAccessCheckAfterIdentityResolved() {
-        Log.d("PlaylistActivity", "=== continueAccessCheckAfterIdentityResolved ===")
-
         val resolvedUid = uid
         if (currentUserEmail == null || resolvedUid == null) {
-            Log.e("PlaylistActivity", "❌ UID or email is null")
             showLoggedOutState()
             return
         }
@@ -396,10 +377,7 @@ open class PlaylistActivity : BaseActivity() {
                 }
                 checkRegularAccess()
             }
-            .addOnFailureListener { e ->
-                Log.e("PlaylistActivity", "Failed to get user type: ${e.message}", e)
-                checkRegularAccess()
-            }
+            .addOnFailureListener { checkRegularAccess() }
     }
 
     private fun showOwnerAccessCount() {
@@ -427,7 +405,6 @@ open class PlaylistActivity : BaseActivity() {
                     loadProgressForLearner()
                 }
             } else {
-                // Not a full playlist owner — still fetch individual ownership
                 loadOwnedVideoIds {
                     if (ownedVideoIds.isNotEmpty()) {
                         loadProgressForLearner()
@@ -437,8 +414,7 @@ open class PlaylistActivity : BaseActivity() {
                                 currentUserCredits = doc.getLong("credits")?.toInt() ?: 0
                                 updateAccessButton()
                             }
-                            .addOnFailureListener { e ->
-                                Log.e("PlaylistActivity", "Failed to get user credits: ${e.message}", e)
+                            .addOnFailureListener {
                                 updateAccessButton()
                             }
                     }
@@ -447,7 +423,6 @@ open class PlaylistActivity : BaseActivity() {
         }
     }
 
-    /** Loads the set of individually purchased video IDs for this playlist. */
     private fun loadOwnedVideoIds(onDone: (() -> Unit)? = null) {
         val resolvedUid = uid ?: return
         PlaylistManager.getOwnedVideoIds(resolvedUid, skillId) { ids ->
@@ -619,10 +594,6 @@ open class PlaylistActivity : BaseActivity() {
     // ═════════════════════════════════════════════════════════════
 
     private fun showPurchaseVideoDialog(video: PlaylistVideo) {
-        // FIX: reject the dialog entirely if another purchase is in flight.
-        // Before this guard, dismissing one dialog mid-purchase and tapping
-        // a different Buy button could queue a second dialog whose server
-        // call would fail with "Already purchased" — confusing UX.
         if (purchaseInProgress) {
             Toast.makeText(this, "A purchase is already in progress", Toast.LENGTH_SHORT).show()
             return
@@ -633,7 +604,6 @@ open class PlaylistActivity : BaseActivity() {
             return
         }
 
-        // Free videos — grant access immediately
         if (video.credits <= 0) {
             ownedVideoIds.add(video.id)
             bindVideosList()
@@ -646,7 +616,6 @@ open class PlaylistActivity : BaseActivity() {
             return
         }
 
-        // Pre-check balance before showing the dialog so we can warn early
         db.collection("users").document(userUid).get()
             .addOnSuccessListener { doc ->
                 val balance = doc.getLong("credits")?.toInt() ?: 0
@@ -737,9 +706,6 @@ open class PlaylistActivity : BaseActivity() {
         val userUid = uid ?: return
         val userEmail = currentUserEmail ?: FirebaseAuth.getInstance().currentUser?.email.orEmpty()
 
-        // FIX: set the in-flight flag so any concurrent tap on another Buy
-        // button (playlist OR video) is rejected before showing another
-        // dialog. Reset in both callbacks.
         purchaseInProgress = true
         btnAccessPlaylist.isEnabled = false
 
@@ -753,12 +719,9 @@ open class PlaylistActivity : BaseActivity() {
                 runOnUiThread {
                     purchaseInProgress = false
                     btnAccessPlaylist.isEnabled = true
-
-                    // Update local state
                     ownedVideoIds.add(video.id)
                     currentUserCredits -= price
 
-                    // Record in points ledger (matches purchasePlaylist pattern)
                     PointsLedger.recordSpent(
                         userId = userEmail,
                         points = price,
@@ -766,7 +729,6 @@ open class PlaylistActivity : BaseActivity() {
                         refId = "${skillId}__${video.id}"
                     )
 
-                    // Re-bind so the new ownership state is reflected
                     bindVideosList()
                     loadProgressForLearner()
 
@@ -782,6 +744,8 @@ open class PlaylistActivity : BaseActivity() {
                             "Not enough credits for this video"
                         e.message?.contains("Already purchased", ignoreCase = true) == true ->
                             "Already purchased"
+                        e.message?.contains("already own this playlist", ignoreCase = true) == true ->
+                            "You already own the full playlist"
                         else -> "Purchase failed: ${e.message}"
                     }
                     Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -798,7 +762,6 @@ open class PlaylistActivity : BaseActivity() {
         val resolvedUid = uid ?: return
         if (isOwner) return
 
-        // Only show progress if the user has some access
         if (!hasAccess && ownedVideoIds.isEmpty()) {
             progressIndicatorWatched.visibility = View.GONE
             tvProgressLabel.visibility = View.GONE
@@ -842,28 +805,176 @@ open class PlaylistActivity : BaseActivity() {
         return false
     }
 
+    // ═════════════════════════════════════════════════════════════
+    // DEMO VIDEO — CHANGED: now respects demoVideoCredits
+    // ═════════════════════════════════════════════════════════════
+
     private fun playDemoVideo() {
-        playlist.demoVideoUrl?.let { url ->
-            val intent = Intent(this, VideoPlayerActivity::class.java)
-            intent.putExtra("videoUrl", url)
-            intent.putExtra("skillTitle", "Preview: ${playlist.title}")
-            intent.putExtra("skillCategory", playlist.category)
-            intent.putExtra("skillUserId", playlist.userId)
-            intent.putExtra("skillUserName", playlist.userName)
-            intent.putExtra("skillCredits", 0)
-            intent.putExtra("skillDescription", "Demo video for playlist")
-            intent.putExtra("playlistId", playlist.id)
-            intent.putExtra("videoId", "demo")
-            intent.putExtra("totalVideos", 0)
-            startActivity(intent)
-        } ?: run {
+        val url = playlist.demoVideoUrl
+        if (url.isNullOrBlank()) {
             Toast.makeText(this, "Demo video not available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val demoPrice = playlist.demoVideoCredits
+
+        // Case A: free demo — always play
+        if (demoPrice <= 0) {
+            openPlayer(url)
+            return
+        }
+        // Owner sees their own demo free
+        if (isOwner) {
+            openPlayer(url)
+            return
+        }
+
+        val userUid = uid ?: run {
+            Toast.makeText(this, "Please log in first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // Case B/C: paid demo — check purchase state ("demo" pseudo-videoId)
+        PlaylistManager.hasPurchasedVideo(userUid, playlist.id, "demo") { purchased ->
+            runOnUiThread {
+                if (purchased) {
+                    openPlayer(url)                        // Case C
+                } else {
+                    showDemoPurchaseDialog(demoPrice)      // Case B
+                }
+            }
         }
     }
 
+    private fun openPlayer(url: String) {
+        val intent = Intent(this, VideoPlayerActivity::class.java)
+        intent.putExtra("videoUrl", url)
+        intent.putExtra("skillTitle", "Preview: ${playlist.title}")
+        intent.putExtra("skillCategory", playlist.category)
+        intent.putExtra("skillUserId", playlist.userId)
+        intent.putExtra("skillUserName", playlist.userName)
+        intent.putExtra("skillCredits", 0)
+        intent.putExtra("skillDescription", "Demo video for playlist")
+        intent.putExtra("playlistId", playlist.id)
+        intent.putExtra("videoId", "demo")
+        intent.putExtra("totalVideos", 0)
+        startActivity(intent)
+    }
+
+    private fun showDemoPurchaseDialog(price: Int) {
+        if (purchaseInProgress) {
+            Toast.makeText(this, "A purchase is already in progress", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val userUid = uid ?: return
+
+        db.collection("users").document(userUid).get()
+            .addOnSuccessListener { doc ->
+                val balance = doc.getLong("credits")?.toInt() ?: 0
+                if (balance < price) {
+                    // Case D: insufficient credits
+                    Toast.makeText(
+                        this,
+                        "Not enough credits. You have $balance, need $price. Buy credits to continue.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@addOnSuccessListener
+                }
+
+                val root = dialogCard()
+                root.addView(TextView(this).apply {
+                    text = "🔓"
+                    textSize = 30f
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(8) }
+                })
+                root.addView(TextView(this).apply {
+                    text = "Unlock demo video?"
+                    setTextColor(currentTextPrimary())
+                    textSize = 17f
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                })
+                root.addView(TextView(this).apply {
+                    text = "This will use $price credits.\n\nYour balance: $balance credits"
+                    setTextColor(currentTextSecondary())
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10); bottomMargin = dp(18) }
+                })
+
+                val dialog = AlertDialog.Builder(this).setView(root).create()
+                dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+                val buttonRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                val btnCancel = pillButton("Cancel", currentSecondaryBtnBg(), currentSecondaryBtnText()).apply {
+                    setOnClickListener { dialog.dismiss() }
+                }
+                val btnBuy = pillButton("Buy for $price", Color.parseColor("#7C3AED"), Color.WHITE).apply {
+                    setOnClickListener {
+                        dialog.dismiss()
+                        performDemoPurchase(price)
+                    }
+                }
+                buttonRow.addView(
+                    btnCancel,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+                )
+                buttonRow.addView(btnBuy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                root.addView(buttonRow)
+                dialog.show()
+            }
+            .addOnFailureListener { e ->
+                Toast.makeText(this, "Failed to check balance: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    private fun performDemoPurchase(price: Int) {
+        if (purchaseInProgress) return
+        val userUid = uid ?: return
+        val userEmail = currentUserEmail ?: FirebaseAuth.getInstance().currentUser?.email.orEmpty()
+
+        purchaseInProgress = true
+        btnAccessPlaylist.isEnabled = false
+
+        PlaylistManager.purchaseVideo(
+            uid = userUid,
+            playlistId = playlist.id,
+            videoId = "demo",
+            price = price,
+            videoTitle = "Demo: ${playlist.title}",
+            onSuccess = {
+                runOnUiThread {
+                    purchaseInProgress = false
+                    btnAccessPlaylist.isEnabled = true
+                    currentUserCredits -= price
+                    PointsLedger.recordSpent(
+                        userId = userEmail,
+                        points = price,
+                        title = "Bought demo: ${playlist.title}",
+                        refId = "${playlist.id}__demo"
+                    )
+                    Toast.makeText(this, "Demo unlocked!", Toast.LENGTH_SHORT).show()
+                    // Now play the demo — the ownership check will pass
+                    playDemoVideo()
+                }
+            },
+            onFailure = { e ->
+                runOnUiThread {
+                    purchaseInProgress = false
+                    btnAccessPlaylist.isEnabled = true
+                    Toast.makeText(this, e.message ?: "Purchase failed", Toast.LENGTH_LONG).show()
+                }
+            }
+        )
+    }
+
     private fun playVideo(video: PlaylistVideo) {
-        // Ownership check — the row/button also gates this, but repeat here
-        // so any direct call can't bypass it.
         if (!canWatch(video)) {
             Toast.makeText(this, "Purchase this video to watch it", Toast.LENGTH_SHORT).show()
             showPurchaseVideoDialog(video)

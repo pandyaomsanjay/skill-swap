@@ -85,7 +85,7 @@
                 android:orientation="vertical"
                 android:visibility="visible">
 
-                <!-- 1. Skill Details Card (mirrors "Playlist Details" card) -->
+                <!-- 1. Skill Details Card -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/cardSkillDetails"
                     android:layout_width="match_parent"
@@ -193,7 +193,7 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- 2. Select Video Card (mirrors "Demo / Preview Video" card) -->
+                <!-- 2. Select Video Card -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/cardVideoUpload"
                     android:layout_width="match_parent"
@@ -295,7 +295,6 @@
                             </LinearLayout>
                         </com.google.android.material.card.MaterialCardView>
 
-                        <!-- Progress Bar (upload progress for the selected video) -->
                         <ProgressBar
                             android:id="@+id/progressBarVideoUpload"
                             style="?android:attr/progressBarStyleHorizontal"
@@ -621,6 +620,25 @@
                             android:textColor="#9AA7B0"
                             android:textSize="11sp" />
 
+                        <!-- NEW: Demo credits input. 0 = free preview. -->
+                        <com.google.android.material.textfield.TextInputLayout
+                            android:id="@+id/demoCreditsLayout"
+                            style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:hint="Demo credits (0 = free preview)"
+                            app:boxStrokeColor="#456882"
+                            app:hintTextColor="#1B3C53">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/etDemoCredits"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:inputType="number"
+                                android:textColor="#1B3C53" />
+                        </com.google.android.material.textfield.TextInputLayout>
+
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
@@ -668,7 +686,6 @@
                                 android:textSize="13sp" />
                         </LinearLayout>
 
-                        <!-- RecyclerView for videos -->
                         <androidx.recyclerview.widget.RecyclerView
                             android:id="@+id/rvPlaylistVideos"
                             android:layout_width="match_parent"
@@ -676,7 +693,6 @@
                             android:nestedScrollingEnabled="false"
                             android:layout_marginBottom="8dp" />
 
-                        <!-- Add Video button -->
                         <TextView
                             android:id="@+id/btnAddVideo"
                             android:layout_width="match_parent"

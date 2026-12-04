@@ -21,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope   // NEW
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -47,27 +48,32 @@ class AddSkillActivity : BaseActivity() {
         private const val MAX_VIDEO_SIZE_BYTES = MAX_VIDEO_SIZE_MB * 1024 * 1024L
         private const val STORAGE_BUCKET = "skill-videos"
         private const val MEDIA_BUCKET = "media"
-        private const val REQUEST_ADD_VIDEO = 1001
+        // REQUEST_ADD_VIDEO constant removed — now using registerForActivityResult
 
-        // Same prefs file / key SettingsActivity and Home write to, so the
-        // dark mode choice made there is reflected here automatically.
         private const val PREFS_NAME = "SkillSwapPrefs"
         private const val KEY_DARK_MODE = "dark_mode"
     }
 
     private var credits = 0
-    private var selectedVideoUri: Uri? = null          // for single video
-    private var selectedDemoUri: Uri? = null           // for playlist demo
-    private var selectedThumbnailUri: Uri? = null      // for playlist thumbnail
+    private var selectedVideoUri: Uri? = null
+    private var selectedDemoUri: Uri? = null
+    private var selectedThumbnailUri: Uri? = null
     private var selectedType = "single"
 
     private val playlistVideos = mutableListOf<PlaylistVideo>()
     private lateinit var playlistAdapter: PlaylistVideoListAdapter
 
-    // Launchers
+    // ─── Launchers ──────────────────────────────────────────────────────────
     private lateinit var videoPickerLauncher: androidx.activity.result.ActivityResultLauncher<String>
     private lateinit var demoPickerLauncher: androidx.activity.result.ActivityResultLauncher<String>
     private lateinit var thumbnailPickerLauncher: androidx.activity.result.ActivityResultLauncher<String>
+
+    // NEW: Replaces startActivityForResult + onActivityResult, which was
+    // intermittently dropping the result when mixed with other modern
+    // registerForActivityResult launchers. That is the actual root cause of
+    // "only one video appears" for playlists with multiple videos.
+    private lateinit var playlistVideoLauncher:
+            androidx.activity.result.ActivityResultLauncher<Intent>
 
     private lateinit var db: FirebaseFirestore
     private lateinit var sharedPreferences: SharedPreferences
@@ -75,7 +81,7 @@ class AddSkillActivity : BaseActivity() {
     private var isDarkModeEnabled = false
 
     // ---------------------------------------------------------------------
-    // LIGHT THEME PALETTE (same hex values as Settings/Home, for consistency)
+    // LIGHT THEME PALETTE
     // ---------------------------------------------------------------------
     private val lightScreenBg = Color.parseColor("#EAF1F5")
     private val lightCardBg = Color.parseColor("#FFFFFF")
@@ -104,7 +110,6 @@ class AddSkillActivity : BaseActivity() {
     private val darkToggleUncheckedBg = Color.parseColor("#16232E")
     private val darkDashedBg = Color.parseColor("#16232E")
 
-    // ─── Category picker (bottom sheet) — computed live from current theme ────
     private fun pickerBg(): Int = if (isDarkModeEnabled) darkCardBg else Color.WHITE
     private fun pickerTitleColor(): Int = if (isDarkModeEnabled) darkTextPrimary else Color.parseColor("#1B3C53")
     private fun pickerSubtitleColor(): Int = if (isDarkModeEnabled) darkTextSecondary else Color.parseColor("#456882")
@@ -142,6 +147,13 @@ class AddSkillActivity : BaseActivity() {
     private lateinit var tvSavings: TextView
     private lateinit var llSavings: LinearLayout
 
+    // NEW: Demo credits input. Nullable so this activity still compiles
+    // and runs even if the XML hasn't been updated yet — a null field just
+    // means "no way to configure a paid demo from this screen" and the
+    // demo will be saved as free (demoVideoCredits = 0).
+    private var demoCreditsLayout: TextInputLayout? = null
+    private var etDemoCredits: TextInputEditText? = null
+
     // Playlist demo & thumbnail
     private lateinit var btnSelectDemo: TextView
     private lateinit var tvDemoFileName: TextView
@@ -176,6 +188,26 @@ class AddSkillActivity : BaseActivity() {
         }
         thumbnailPickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             uri?.let { handleThumbnailSelected(it) }
+        }
+        // NEW: modern launcher for the playlist video picker sub-activity.
+        playlistVideoLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val video = result.data?.getParcelableExtra<PlaylistVideo>("video")
+                if (video != null) {
+                    playlistVideos.add(video)
+                    playlistAdapter.notifyItemInserted(playlistVideos.size - 1)
+                    updateVideoCount()
+                    updateSavings()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Failed to add video",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         }
 
         // ─── Toolbar ──────────────────────────────────────────────────────
@@ -321,11 +353,12 @@ class AddSkillActivity : BaseActivity() {
         })
         itemTouchHelper.attachToRecyclerView(rvPlaylistVideos)
 
-        // ─── Add video ────────────────────────────────────────────────────
+        // ─── Add video — CHANGED to use modern launcher ───────────────────
         btnAddVideo.setOnClickListener {
-            val intent = Intent(this, AddPlaylistVideoActivity::class.java)
-            intent.putExtra("videoCount", playlistVideos.size)
-            startActivityForResult(intent, REQUEST_ADD_VIDEO)
+            playlistVideoLauncher.launch(
+                Intent(this, AddPlaylistVideoActivity::class.java)
+                    .putExtra("videoCount", playlistVideos.size)
+            )
         }
 
         // ─── Publish single video ────────────────────────────────────────
@@ -376,7 +409,6 @@ class AddSkillActivity : BaseActivity() {
                 return@setOnClickListener
             }
 
-            // Validate each video
             for (video in playlistVideos) {
                 if (video.title.isBlank() || video.videoUrl.isBlank()) {
                     Toast.makeText(this, "All videos must have a title and URL", Toast.LENGTH_SHORT).show()
@@ -401,18 +433,12 @@ class AddSkillActivity : BaseActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Pick up a dark-mode change made on the Settings screen since we last showed this one
         val savedDarkMode = sharedPreferences.getBoolean(KEY_DARK_MODE, false)
         if (savedDarkMode != isDarkModeEnabled) {
             applyTheme(savedDarkMode)
         }
     }
 
-    /**
-     * Fires when the SYSTEM's own light/dark setting changes while this screen is open
-     * (requires android:configChanges="uiMode" on this activity in the manifest). We
-     * ignore the system's switch and re-assert our own saved preference instead.
-     */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyTheme(isDarkModeEnabled)
@@ -448,6 +474,10 @@ class AddSkillActivity : BaseActivity() {
         tvSavings = findViewById(R.id.tvSavings)
         llSavings = findViewById(R.id.llSavings)
 
+        // NEW: demo credits input (nullable-safe so missing XML does not crash)
+        demoCreditsLayout = findViewById(R.id.demoCreditsLayout)
+        etDemoCredits = findViewById(R.id.etDemoCredits)
+
         // Playlist demo & thumbnail
         btnSelectDemo = findViewById(R.id.btnSelectDemo)
         tvDemoFileName = findViewById(R.id.tvDemoFileName)
@@ -473,7 +503,6 @@ class AddSkillActivity : BaseActivity() {
     private fun currentTextPrimary(): Int = if (isDarkModeEnabled) darkTextPrimary else lightTextPrimary
     private fun currentTextSecondary(): Int = if (isDarkModeEnabled) darkTextSecondary else lightTextSecondary
 
-    /** Recolors every themed view on the page to match light/dark mode. */
     private fun applyTheme(isDark: Boolean) {
         isDarkModeEnabled = isDark
 
@@ -489,11 +518,9 @@ class AddSkillActivity : BaseActivity() {
         val toggleUncheckedBg = if (isDark) darkToggleUncheckedBg else lightToggleUncheckedBg
         val dashedBg = if (isDark) darkDashedBg else lightDashedBg
 
-        // Root + toolbar
         findViewById<View>(R.id.rootLayout)?.setBackgroundColor(screenBg)
         findViewById<androidx.appcompat.widget.Toolbar>(R.id.toolbar)?.setBackgroundColor(headerBg)
 
-        // All outer cards get the same background/stroke treatment
         listOf(
             R.id.cardSkillDetails, R.id.cardVideoUpload, R.id.cardVideoSelectRow,
             R.id.cardPlaylistDetails, R.id.cardThumbnailSelect,
@@ -506,10 +533,8 @@ class AddSkillActivity : BaseActivity() {
             }
         }
 
-        // Credits counter chip
         findViewById<MaterialCardView>(R.id.cardCreditsCounter)?.setCardBackgroundColor(chipBg)
 
-        // Primary (bold, navy/cream) titles and labels
         listOf(
             R.id.tvSkillTypeLabel, R.id.tvSkillDetailsTitle, R.id.tvSelectVideoTitle,
             R.id.tvPlaylistDetailsTitle, R.id.tvDemoTitle,
@@ -517,7 +542,6 @@ class AddSkillActivity : BaseActivity() {
             R.id.tvCredits, R.id.tvTotalIndividualPrice
         ).forEach { id -> findViewById<TextView>(id)?.setTextColor(textPrimary) }
 
-        // Secondary (steel-blue/gray) labels and hint text
         listOf(
             R.id.tvSelectVideoDescription, R.id.tvThumbnailLabel, R.id.tvThumbnailHint,
             R.id.tvDemoDescription, R.id.tvDemoSizeHint, R.id.tvPricingSubtitle,
@@ -525,7 +549,6 @@ class AddSkillActivity : BaseActivity() {
             R.id.tvVideoFileName, R.id.tvThumbnailFileName, R.id.tvDemoFileName
         ).forEach { id -> findViewById<TextView>(id)?.setTextColor(textSecondary) }
 
-        // Icons that sit next to file-select rows
         listOf(R.id.ivVideoThumbnail, R.id.ivThumbnailPreview).forEach { id ->
             findViewById<ImageView>(id)?.imageTintList = ColorStateList.valueOf(textSecondary)
         }
@@ -533,8 +556,6 @@ class AddSkillActivity : BaseActivity() {
             findViewById<ImageButton>(id)?.imageTintList = ColorStateList.valueOf(textPrimary)
         }
 
-        // All outlined TextInputLayouts get the same box stroke / hint color; the
-        // EditText/AutoCompleteTextView inside gets the primary text color.
         listOf(
             R.id.titleLayout, R.id.categoryLayout, R.id.descriptionLayout, R.id.durationLayout,
             R.id.playlistTitleLayout, R.id.playlistCategoryLayout,
@@ -546,23 +567,29 @@ class AddSkillActivity : BaseActivity() {
                 defaultHintTextColor = ColorStateList.valueOf(textSecondary)
             }
         }
+
         listOf(
             R.id.etTitle, R.id.actvCategory, R.id.etDescription, R.id.etDuration,
             R.id.etPlaylistTitle, R.id.actvPlaylistCategory, R.id.etPlaylistDescription, R.id.etPlaylistDuration
         ).forEach { id -> (findViewById<View>(id) as? TextView)?.setTextColor(textPrimary) }
 
-        // "Select" / "Upload" navy pill buttons — tint the pill_navy_bg drawable itself
+        // NEW: theme the demo credits input if the layout was updated
+        demoCreditsLayout?.apply {
+            boxStrokeColor = textSecondary
+            hintTextColor = ColorStateList.valueOf(textPrimary)
+            defaultHintTextColor = ColorStateList.valueOf(textSecondary)
+        }
+        etDemoCredits?.setTextColor(textPrimary)
+
         listOf(R.id.btnSelectVideo, R.id.btnSelectThumbnail, R.id.btnSelectDemo).forEach { id ->
             findViewById<TextView>(id)?.let { ViewCompat.setBackgroundTintList(it, ColorStateList.valueOf(pillBg)) }
         }
 
-        // "+ Add Video" dashed button
         findViewById<TextView>(R.id.btnAddVideo)?.apply {
             setTextColor(textPrimary)
             ViewCompat.setBackgroundTintList(this, ColorStateList.valueOf(dashedBg))
         }
 
-        // Toggle buttons re-themed with current palette
         findViewById<MaterialButton>(R.id.btnSingleVideo)?.let {
             updateToggleButtonTheme(it, toggleGroup.checkedButtonId == R.id.btnSingleVideo)
         }
@@ -570,15 +597,12 @@ class AddSkillActivity : BaseActivity() {
             updateToggleButtonTheme(it, toggleGroup.checkedButtonId == R.id.btnPlaylist)
         }
 
-        // Status bar / nav bar to match theme
         val insetsController = WindowCompat.getInsetsController(window, window.decorView)
         insetsController.isAppearanceLightStatusBars = !isDark
         insetsController.isAppearanceLightNavigationBars = !isDark
         window.statusBarColor = headerBg
         window.navigationBarColor = screenBg
 
-        // Elevated header can keep a stale cached layer after a config change
-        // without a full Activity recreation — force it to redraw.
         forceRedraw(R.id.rootLayout)
         forceRedraw(R.id.toolbar)
     }
@@ -589,12 +613,10 @@ class AddSkillActivity : BaseActivity() {
         view.requestLayout()
     }
 
-    // ─── Update video count ──────────────────────────────────────────────
     private fun updateVideoCount() {
         tvVideoCount.text = "${playlistVideos.size} videos"
     }
 
-    // ─── Update savings ──────────────────────────────────────────────────
     private fun updateSavings() {
         val totalIndividual = playlistVideos.sumOf { it.credits }
         val playlistPrice = credits
@@ -614,24 +636,8 @@ class AddSkillActivity : BaseActivity() {
         }
     }
 
-    // ─── Handle result from AddPlaylistVideoActivity ────────────────────
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_ADD_VIDEO && resultCode == RESULT_OK) {
-            // Use getParcelableExtra (since PlaylistVideo is Parcelable)
-            val video = data?.getParcelableExtra<PlaylistVideo>("video")
-            if (video != null) {
-                playlistVideos.add(video)
-                playlistAdapter.notifyItemInserted(playlistVideos.size - 1)
-                updateVideoCount()
-                updateSavings()
-            } else {
-                Toast.makeText(this, "Failed to add video", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
+    // onActivityResult override REMOVED — handled by playlistVideoLauncher now.
 
-    // ─── Toggle button theme ──────────────────────────────────────────────
     private fun updateToggleButtonTheme(button: MaterialButton, isChecked: Boolean) {
         val checkedBg = currentTextPrimary()
         val uncheckedBg = if (isDarkModeEnabled) darkToggleUncheckedBg else lightToggleUncheckedBg
@@ -651,7 +657,6 @@ class AddSkillActivity : BaseActivity() {
         button.rippleColor = ColorStateList.valueOf(Color.parseColor("#D2C1B6"))
     }
 
-    // ─── Category bottom sheet ────────────────────────────────────────────
     private fun showCategoryBottomSheet(
         actvCategory: MaterialAutoCompleteTextView,
         categories: Array<String>
@@ -765,7 +770,6 @@ class AddSkillActivity : BaseActivity() {
         }
     }
 
-    // ─── File size validation ──────────────────────────────────────────────
     private fun checkFileSize(uri: Uri, maxBytes: Long = MAX_VIDEO_SIZE_BYTES): Boolean {
         val cursor = contentResolver.query(uri, null, null, null, null)
         val sizeIndex = cursor?.getColumnIndex(android.provider.OpenableColumns.SIZE)
@@ -784,7 +788,6 @@ class AddSkillActivity : BaseActivity() {
         return fileSize / (1024 * 1024)
     }
 
-    // ─── Single video selection ──────────────────────────────────────────
     private fun handleSingleVideoSelected(uri: Uri) {
         if (!checkFileSize(uri)) {
             Toast.makeText(
@@ -801,7 +804,6 @@ class AddSkillActivity : BaseActivity() {
         btnCancelVideo.visibility = View.VISIBLE
     }
 
-    // ─── Playlist demo selection ──────────────────────────────────────────
     private fun handleDemoSelected(uri: Uri) {
         if (!checkFileSize(uri)) {
             Toast.makeText(
@@ -816,7 +818,6 @@ class AddSkillActivity : BaseActivity() {
         btnRemoveDemo.visibility = View.VISIBLE
     }
 
-    // ─── Playlist thumbnail selection ─────────────────────────────────────
     private fun handleThumbnailSelected(uri: Uri) {
         selectedThumbnailUri = uri
         Glide.with(this).load(uri).into(ivThumbnailPreview)
@@ -824,7 +825,6 @@ class AddSkillActivity : BaseActivity() {
         btnRemoveThumbnail.visibility = View.VISIBLE
     }
 
-    // ─── Upload helpers ──────────────────────────────────────────────────
     private suspend fun uploadVideoToSupabase(uri: Uri, fileName: String): String? {
         return try {
             val bucket = SupabaseClient.client.storage.from(STORAGE_BUCKET)
@@ -864,7 +864,7 @@ class AddSkillActivity : BaseActivity() {
         }
     }
 
-    // ─── Upload single video ──────────────────────────────────────────────
+    // ─── CHANGED: lifecycleScope instead of CoroutineScope leak ────────────
     private fun uploadSingleVideoAndSave(
         userEmail: String,
         userName: String,
@@ -878,7 +878,7 @@ class AddSkillActivity : BaseActivity() {
     ) {
         val skillId = db.collection("skills").document().id
         val fileName = "single_videos/${skillId}.mp4"
-        CoroutineScope(Dispatchers.Main).launch {
+        lifecycleScope.launch {                                   // CHANGED
             btnPublish.isEnabled = false
             progressBar.visibility = View.VISIBLE
             try {
@@ -904,6 +904,7 @@ class AddSkillActivity : BaseActivity() {
                     videos = null,
                     thumbnailUrl = null,
                     demoVideoUrl = null,
+                    demoVideoCredits = 0,
                     videoCount = 0,
                     totalDuration = duration
                 )
@@ -925,7 +926,7 @@ class AddSkillActivity : BaseActivity() {
         }
     }
 
-    // ─── Upload playlist ──────────────────────────────────────────────────
+    // ─── CHANGED: lifecycleScope + demoCredits + videoPrices ───────────────
     private fun uploadPlaylistAndSave(
         userEmail: String,
         userName: String,
@@ -938,7 +939,14 @@ class AddSkillActivity : BaseActivity() {
     ) {
         val skillId = db.collection("skills").document().id
 
-        CoroutineScope(Dispatchers.Main).launch {
+        // NEW: read the demo price from the input (defaults to 0 = free)
+        val demoCredits = etDemoCredits?.text?.toString()?.trim()?.toIntOrNull() ?: 0
+
+        // NEW: denormalized per-video prices, used by the Firestore rules
+        // to verify the amount paid matches the video's configured price.
+        val videoPricesMap = playlistVideos.associate { it.id to it.credits }
+
+        lifecycleScope.launch {                                   // CHANGED
             btnPublish.isEnabled = false
             btnPublish.text = "Uploading..."
 
@@ -968,7 +976,7 @@ class AddSkillActivity : BaseActivity() {
                     }
                 }
 
-                // 3. Build skill object (videos already have URLs from AddPlaylistVideoActivity)
+                // 3. Build skill object
                 val skill = Skill(
                     id = skillId,
                     userId = userEmail,
@@ -984,8 +992,10 @@ class AddSkillActivity : BaseActivity() {
                     videos = playlistVideos.toList(),
                     thumbnailUrl = thumbUrl,
                     demoVideoUrl = demoUrl,
+                    demoVideoCredits = demoCredits,             // NEW
                     videoCount = playlistVideos.size,
-                    totalDuration = duration
+                    totalDuration = duration,
+                    videoPrices = videoPricesMap                // NEW
                 )
 
                 db.collection("skills").document(skillId).set(skill)
@@ -1037,7 +1047,6 @@ class AddSkillActivity : BaseActivity() {
             holder.tvDuration.setTextColor(currentTextSecondary())
             holder.tvCredits.setTextColor(currentTextSecondary())
 
-            // Placeholder thumbnail – load from videoUrl if available
             if (video.videoUrl.isNotBlank()) {
                 Glide.with(holder.itemView.context)
                     .load(video.videoUrl)

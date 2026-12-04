@@ -41,12 +41,6 @@ data class Skill(
     // ─────────────────────────────────────────────────────────
     // TYPE DISCRIMINATOR
     // ─────────────────────────────────────────────────────────
-    /**
-     * High-level container type.
-     *   "single"   → one video
-     *   "playlist" → collection of videos
-     *   "resource" → notes / pdf / document / course / live session / other
-     */
     val skillType: String = "single",
 
     // ─────────────────────────────────────────────────────────
@@ -58,104 +52,71 @@ data class Skill(
     // Playlist-specific
     val thumbnailUrl: String? = null,           // cover image (or fallback for single)
     val demoVideoUrl: String? = null,           // preview video (playlist)
+    val demoVideoCredits: Int = 0,              // NEW: 0 = free preview, > 0 = paid demo
     val videoCount: Int = 0,                    // number of videos in the playlist
     val totalDuration: String? = null,          // "45 min", "2h 15m"
 
     // ─────────────────────────────────────────────────────────
     // RESOURCE-CENTRIC FIELDS (skillType = "resource")
     // ─────────────────────────────────────────────────────────
-    /**
-     * Specific resource type when skillType = "resource".
-     * One of: "VIDEO", "NOTES", "PDF", "DOCUMENT", "COURSE", "LIVE_SESSION", "OTHER"
-     *
-     * Defaults to "VIDEO" so old video/playlist docs still parse.
-     */
     val resourceType: String = "VIDEO",
-
-    /** Supabase Storage URL of the uploaded file (PDF, DOC, DOCX, etc.). */
     val resourceUrl: String? = null,
-
-    /** Inline text content — used only when resourceType = "NOTES". */
     val textContent: String? = null,
-
-    /** File size in bytes — used for display. */
     val fileSize: Long = 0L,
-
-    /** MIME type of the uploaded file, e.g. "application/pdf". */
     val mimeType: String? = null,
 
     // ─────────────────────────────────────────────────────────
     // LIVE SESSION FIELDS (resourceType = "LIVE_SESSION")
     // ─────────────────────────────────────────────────────────
-
-    /** "Google Meet" | "Zoom" | "Microsoft Teams" | "In-person" | "Other". */
     val liveSessionPlatform: String? = null,
-
-    /** "online" | "offline". */
     val liveSessionMode: String? = null,
-
-    /** Session length in minutes (integer, for calculations). */
     val liveSessionDurationMin: Int = 0,
-
-    /**
-     * Private meeting link.
-     * Must NOT be shown to the counterparty until the trade is finalized
-     * (see Trade.shouldExposeMeetingDetails).
-     */
     val liveSessionMeetingLink: String? = null,
-
-    /** Physical location — used when liveSessionMode = "offline". */
     val liveSessionLocation: String? = null,
 
     // ─────────────────────────────────────────────────────────
     // UPLOADER-FACING METRICS
     // ─────────────────────────────────────────────────────────
-
-    /**
-     * Denormalized counter of how many people currently have access to this
-     * playlist (i.e. have purchased/unlocked it with points). Incremented
-     * atomically inside PlaylistManager.purchasePlaylist's transaction —
-     * never computed client-side from a purchase subcollection query.
-     */
     val accessCount: Int = 0,
     val isActive: Boolean = true,
     val isDeleted: Boolean = false,
-    val deactivatedAt: Long? = null
+    val deactivatedAt: Long? = null,
 
+    // ─────────────────────────────────────────────────────────
+    // NEW: Denormalized per-video prices.
+    // Map key = PlaylistVideo.id, value = credits required for that video.
+    // Stored at publish time so Firestore rules can verify purchase amounts
+    // without needing to index into the nested videos[] array.
+    // Null on legacy documents — the rules handle that case gracefully.
+    // ─────────────────────────────────────────────────────────
+    val videoPrices: Map<String, Int>? = null
 ) : Parcelable {
 
     // ═════════════════════════════════════════════════════════════
     // TYPED ACCESSORS — safe with legacy or partial documents
     // ═════════════════════════════════════════════════════════════
 
-    /** Typed resource type — falls back to OTHER for unknown values. */
     val resourceTypeEnum: TradeResourceType
         get() = TradeResourceType.fromString(resourceType)
 
-    /** True for single video or playlist. */
     val isVideoCentric: Boolean
         get() = skillType == "single" || skillType == "playlist"
 
-    /** True for notes / pdf / document / course / live session / other. */
     val isResourceCentric: Boolean
         get() = skillType == "resource"
 
-    /** True if this is a text-only notes resource. */
     val isTextNotes: Boolean
         get() = skillType == "resource"
                 && resourceType == "NOTES"
                 && !textContent.isNullOrBlank()
 
-    /** True if this is a file-backed resource (PDF/DOC/DOCX). */
     val hasAttachedFile: Boolean
         get() = !resourceUrl.isNullOrBlank()
 
-    /** True if this is a live teaching session. */
     val isLiveSession: Boolean
         get() = skillType == "resource"
                 && resourceType == "LIVE_SESSION"
 
-    /** Best display thumbnail: cover > video > demo > null. */
     val displayThumbnailUrl: String?
         get() = when {
             !thumbnailUrl.isNullOrBlank() -> thumbnailUrl
@@ -164,10 +125,6 @@ data class Skill(
             else -> null
         }
 
-    /**
-     * Human-friendly duration label.
-     * Prefers the explicit string, falls back to live-session minutes.
-     */
     val displayDuration: String
         get() = when {
             duration.isNotBlank() -> duration
@@ -176,7 +133,6 @@ data class Skill(
             else -> "—"
         }
 
-    /** Human-friendly file size label. */
     val displayFileSize: String
         get() = when {
             fileSize <= 0L -> "—"
@@ -185,17 +141,21 @@ data class Skill(
             else -> String.format("%.1f MB", fileSize / (1024.0 * 1024.0))
         }
 
-    /** True if this skill is owned by [email]. */
     fun isOwnedBy(email: String): Boolean =
         email.isNotBlank() && userId.equals(email, ignoreCase = true)
 
+    /** Resolves the credits required for a specific video in this playlist. */
+    fun creditsForVideo(videoId: String): Int {
+        videoPrices?.get(videoId)?.let { return it }
+        // Legacy fallback: look inside the videos list
+        return videos?.firstOrNull { it.id == videoId }?.credits ?: 0
+    }
+
     companion object {
-        // ── skillType values ──
         const val TYPE_SINGLE = "single"
         const val TYPE_PLAYLIST = "playlist"
         const val TYPE_RESOURCE = "resource"
 
-        // ── resourceType values (also mirrored in TradeResourceType) ──
         const val RESOURCE_VIDEO = "VIDEO"
         const val RESOURCE_NOTES = "NOTES"
         const val RESOURCE_PDF = "PDF"

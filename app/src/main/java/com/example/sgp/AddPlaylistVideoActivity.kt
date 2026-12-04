@@ -6,7 +6,7 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope                     // NEW
 import com.bumptech.glide.Glide
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.TextInputEditText
@@ -84,14 +84,12 @@ class AddPlaylistVideoActivity : BaseActivity() {
         progressBar = findViewById(R.id.progressBar)
         btnSelectVideo = findViewById(R.id.btnSelectVideo)
 
-        // Show current order
         tvOrderNumber.text = videoOrder.toString()
     }
 
     private fun setupListeners() {
         btnSelectVideo.setOnClickListener { videoPickerLauncher.launch("video/*") }
 
-        // Credits controls
         var credits = 0
         tvCredits.text = credits.toString()
         btnDecrement.setOnClickListener {
@@ -107,7 +105,6 @@ class AddPlaylistVideoActivity : BaseActivity() {
             }
         }
 
-        // Order controls (range: 1 to totalVideos+1)
         btnOrderDecrement.setOnClickListener {
             if (videoOrder > 1) {
                 videoOrder--
@@ -143,7 +140,6 @@ class AddPlaylistVideoActivity : BaseActivity() {
                 return@setOnClickListener
             }
 
-            // If video is not uploaded yet, upload now
             if (uploadedVideoUrl == null && selectedVideoUri != null) {
                 uploadVideoAndAdd(credits)
             } else {
@@ -198,15 +194,20 @@ class AddPlaylistVideoActivity : BaseActivity() {
         }
     }
 
+    // ─── CHANGED: lifecycleScope + explicit error messaging ────────────────
     private fun uploadVideoAndAdd(credits: Int) {
         btnAdd.isEnabled = false
         progressBar.visibility = ProgressBar.VISIBLE
-        CoroutineScope(Dispatchers.Main).launch {
+        lifecycleScope.launch {                                  // CHANGED
             try {
                 val fileName = "playlist_videos/${UUID.randomUUID()}.mp4"
                 val url = uploadVideoToSupabase(selectedVideoUri!!, fileName)
                 if (url == null) {
-                    Toast.makeText(this@AddPlaylistVideoActivity, "Upload failed", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this@AddPlaylistVideoActivity,
+                        "Upload failed. Please check your connection and retry.",
+                        Toast.LENGTH_LONG
+                    ).show()
                     btnAdd.isEnabled = true
                     progressBar.visibility = ProgressBar.GONE
                     return@launch
@@ -214,7 +215,11 @@ class AddPlaylistVideoActivity : BaseActivity() {
                 uploadedVideoUrl = url
                 addVideoToPlaylist(credits)
             } catch (e: Exception) {
-                Toast.makeText(this@AddPlaylistVideoActivity, "Upload error: ${e.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this@AddPlaylistVideoActivity,
+                    "Upload error: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
                 btnAdd.isEnabled = true
                 progressBar.visibility = ProgressBar.GONE
             }
