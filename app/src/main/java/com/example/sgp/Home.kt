@@ -48,6 +48,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import com.onesignal.OneSignal
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
@@ -61,6 +62,17 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
     private var requesterSwapsListener: ListenerRegistration? = null
     private var receiverSwapsListener: ListenerRegistration? = null
     private var skillsCategoryListener: ListenerRegistration? = null
+    private var userDocListener: ListenerRegistration? = null
+    private var userDocListenerEmail: String = ""
+
+    private var statsFetchJob: Job? = null
+    private var statsFetchEmail: String = ""
+    private var pendingStatsRefresh: Boolean = false
+    private var loadedStatsEmail: String = ""
+    private var isDrawerStatsLoading: Boolean = false
+    private var hasDrawerStatsError: Boolean = false
+    private var currentTotalTrades: Int = 0
+    private var currentTotalSkills: Int = 0
 
     private var requesterSwaps: List<Trade> = emptyList()
     private var receiverSwaps: List<Trade> = emptyList()
@@ -114,6 +126,7 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
         const val KEY_USER_TOTAL_TRADES = "user_total_trades"
         const val KEY_USER_RATING = "user_rating"
         const val KEY_USER_TOTAL_SKILLS = "user_total_skills"
+        const val KEY_STATS_OWNER_EMAIL = "user_stats_owner_email"
         const val KEY_USER_PROFILE_IMAGE = "user_profile_image"
         const val KEY_DARK_MODE = "dark_mode"
         const val KEY_PUSH_NOTIFICATIONS = "push_notifications"
@@ -165,6 +178,10 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
 
             override fun onDrawerOpened(drawerView: View) {
                 supportActionBar?.title = "Menu"
+                val activeEmail = currentUserIdForSwaps.ifBlank {
+                    sharedPreferences.getString(KEY_USER_EMAIL, "").orEmpty()
+                }
+                refreshNavigationDrawerStats(activeEmail)
             }
 
             override fun onDrawerClosed(drawerView: View) {
@@ -533,6 +550,12 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
                     }
                 }
                 renderPopularSkillCategories(counts)
+                val activeEmail = currentUserIdForSwaps.ifBlank {
+                    sharedPreferences.getString(KEY_USER_EMAIL, "").orEmpty()
+                }
+                if (activeEmail.isNotBlank() && activeEmail != UserStatsRepository.PLACEHOLDER_EMAIL) {
+                    refreshNavigationDrawerStats(activeEmail)
+                }
             }
     }
 
@@ -596,73 +619,198 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
         category.lowercase().replaceFirstChar { it.uppercase() }
 
     private fun loadUserData() {
-        val userName = sharedPreferences.getString(KEY_USER_NAME, "Guest User") ?: "Guest User"
-        val userEmail = sharedPreferences.getString(KEY_USER_EMAIL, "user@example.com") ?: "user@example.com"
-        val userLocation = sharedPreferences.getString(KEY_USER_LOCATION, "Location not set") ?: "Location not set"
-        val userPoints = sharedPreferences.getInt(KEY_USER_POINTS, 0)
-        val userTotalTrades = sharedPreferences.getInt(KEY_USER_TOTAL_TRADES, 0)
-        val userRating = sharedPreferences.getFloat(KEY_USER_RATING, 0.0f)
-        val userTotalSkills = sharedPreferences.getInt(KEY_USER_TOTAL_SKILLS, 0)
-        val userProfileImage = sharedPreferences.getString(KEY_USER_PROFILE_IMAGE, "") ?: ""
+        val storedName = sharedPreferences.getString(KEY_USER_NAME, "Guest User") ?: "Guest User"
+        val storedEmail = sharedPreferences.getString(KEY_USER_EMAIL, UserStatsRepository.PLACEHOLDER_EMAIL)
+            ?: UserStatsRepository.PLACEHOLDER_EMAIL
+        val storedLocation = sharedPreferences.getString(KEY_USER_LOCATION, "Location not set") ?: "Location not set"
+        val storedPoints = sharedPreferences.getInt(KEY_USER_POINTS, 0)
+        val storedProfileImage = sharedPreferences.getString(KEY_USER_PROFILE_IMAGE, "") ?: ""
 
         val intentName = intent.getStringExtra("userName")
         val intentEmail = intent.getStringExtra("userEmail")
         val intentLocation = intent.getStringExtra("userLocation")
 
-        if (intentName != null && intentEmail != null) {
+        val activeName: String
+        val activeEmail: String
+        val activeLocation: String
+        if (intentName != null && intentEmail != null && intentEmail != storedEmail) {
+            activeName = intentName
+            activeEmail = intentEmail
+            activeLocation = intentLocation ?: "New York, USA"
             with(sharedPreferences.edit()) {
-                putString(KEY_USER_NAME, intentName)
-                putString(KEY_USER_EMAIL, intentEmail)
-                putString(KEY_USER_LOCATION, intentLocation ?: "New York, USA")
-                putInt(KEY_USER_POINTS, 1250)
+                putString(KEY_USER_NAME, activeName)
+                putString(KEY_USER_EMAIL, activeEmail)
+                putString(KEY_USER_LOCATION, activeLocation)
+                putInt(KEY_USER_POINTS, 0)
                 putInt(KEY_USER_TOTAL_TRADES, 0)
                 putFloat(KEY_USER_RATING, 0.0f)
                 putInt(KEY_USER_TOTAL_SKILLS, 0)
+                remove(KEY_STATS_OWNER_EMAIL)
                 apply()
             }
-
-            updateUI(intentName, intentLocation ?: "New York, USA", 1250)
-            updateNavigationHeader(intentName, intentEmail, 1250, 0, 0.0f, 0)
-            loadProfileImage(userProfileImage)
-            listenForRecentSwaps(intentEmail)
         } else {
-            updateUI(userName, userLocation, userPoints)
-            updateNavigationHeader(userName, userEmail, userPoints, userTotalTrades, userRating, userTotalSkills)
-            loadProfileImage(userProfileImage)
-            listenForRecentSwaps(userEmail)
+            activeName = intentName ?: storedName
+            activeEmail = intentEmail ?: storedEmail
+            activeLocation = intentLocation ?: storedLocation
         }
 
-        refreshFromFirestore(userEmail)
+        val statsOwner = sharedPreferences.getString(KEY_STATS_OWNER_EMAIL, null)
+        val hasCachedStatsForAccount = !statsOwner.isNullOrBlank() && statsOwner == activeEmail
+        val isRealUser = activeEmail.isNotBlank() && activeEmail != UserStatsRepository.PLACEHOLDER_EMAIL
+
+        if (hasCachedStatsForAccount) {
+            currentTotalTrades = sharedPreferences.getInt(KEY_USER_TOTAL_TRADES, 0)
+            currentTotalSkills = sharedPreferences.getInt(KEY_USER_TOTAL_SKILLS, 0)
+            loadedStatsEmail = activeEmail
+            isDrawerStatsLoading = false
+            hasDrawerStatsError = false
+        } else {
+            currentTotalTrades = 0
+            currentTotalSkills = 0
+            loadedStatsEmail = ""
+            isDrawerStatsLoading = isRealUser
+            hasDrawerStatsError = false
+        }
+
+        val userRating = if (hasCachedStatsForAccount) {
+            sharedPreferences.getFloat(KEY_USER_RATING, 0.0f)
+        } else {
+            0.0f
+        }
+        val activePoints = if (intentEmail != null && intentEmail != storedEmail) 0 else storedPoints
+
+        updateUI(activeName, activeLocation, activePoints)
+        updateNavigationHeader(
+            activeName,
+            activeEmail,
+            activePoints,
+            currentTotalTrades,
+            userRating,
+            currentTotalSkills
+        )
+        loadProfileImage(storedProfileImage)
+        listenForRecentSwaps(activeEmail)
+        refreshFromFirestore(activeEmail)
+        refreshNavigationDrawerStats(activeEmail)
     }
 
     private fun refreshFromFirestore(email: String) {
-        if (email.isBlank() || email == "user@example.com") return
+        if (email.isBlank() || email == UserStatsRepository.PLACEHOLDER_EMAIL) {
+            userDocListener?.remove()
+            userDocListener = null
+            userDocListenerEmail = ""
+            return
+        }
 
-        db.collection("users").whereEqualTo("email", email).get()
-            .addOnSuccessListener { snapshot ->
-                if (!snapshot.isEmpty) {
-                    val user = snapshot.documents[0].toObject(Users::class.java) ?: return@addOnSuccessListener
+        if (userDocListener != null && userDocListenerEmail == email) return
+
+        userDocListener?.remove()
+        userDocListenerEmail = email
+        userDocListener = db.collection("users").whereEqualTo("email", email)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null || snapshot.isEmpty) return@addSnapshotListener
+                val currentEmail = sharedPreferences.getString(KEY_USER_EMAIL, null)
+                if (!currentEmail.isNullOrBlank() && currentEmail != email) return@addSnapshotListener
+
+                val user = snapshot.documents[0].toObject(Users::class.java) ?: return@addSnapshotListener
+                val ratingValue = user.rating.toFloat()
+                val creditsValue = user.credits ?: 0
+
+                with(sharedPreferences.edit()) {
+                    putString(KEY_USER_NAME, user.name)
+                    putString(KEY_USER_PROFILE_IMAGE, user.profileImage ?: "")
+                    putFloat(KEY_USER_RATING, ratingValue)
+                    putInt(KEY_USER_POINTS, creditsValue)
+                    apply()
+                }
+
+                loadProfileImage(user.profileImage ?: "")
+                findViewById<TextView>(R.id.tvPoints).text = creditsValue.toString()
+                updateNavigationHeader(
+                    user.name,
+                    email,
+                    creditsValue,
+                    currentTotalTrades,
+                    ratingValue,
+                    currentTotalSkills
+                )
+            }
+    }
+
+    /**
+     * Fetches lifetime unique trades and active uploaded skills counts for [email] from Firestore
+     * and updates the navigation drawer stats while persisting cache ownership per account.
+     */
+    private fun refreshNavigationDrawerStats(email: String) {
+        val normalizedEmail = email.trim()
+        if (normalizedEmail.isBlank() || normalizedEmail == UserStatsRepository.PLACEHOLDER_EMAIL) {
+            statsFetchJob?.cancel()
+            pendingStatsRefresh = false
+            statsFetchEmail = ""
+            loadedStatsEmail = ""
+            currentTotalTrades = 0
+            currentTotalSkills = 0
+            isDrawerStatsLoading = false
+            hasDrawerStatsError = false
+            bindNavigationStats(isLoading = false, hasError = false)
+            return
+        }
+
+        if (statsFetchJob?.isActive == true) {
+            if (statsFetchEmail == normalizedEmail) {
+                pendingStatsRefresh = true
+                return
+            }
+            statsFetchJob?.cancel()
+        }
+
+        statsFetchEmail = normalizedEmail
+        pendingStatsRefresh = false
+
+        val hasCachedForEmail = sharedPreferences.getString(KEY_STATS_OWNER_EMAIL, null) == normalizedEmail
+        if (!hasCachedForEmail && loadedStatsEmail != normalizedEmail) {
+            isDrawerStatsLoading = true
+            hasDrawerStatsError = false
+            bindNavigationStats(isLoading = true, hasError = false)
+        }
+
+        statsFetchJob = lifecycleScope.launch {
+            try {
+                val result = UserStatsRepository.fetchUserLifetimeStats(normalizedEmail, db)
+                val activePrefEmail = sharedPreferences.getString(KEY_USER_EMAIL, null)?.trim()
+                if (!activePrefEmail.isNullOrBlank() && activePrefEmail != normalizedEmail) {
+                    return@launch
+                }
+
+                result.onSuccess { stats ->
+                    currentTotalTrades = stats.totalTrades
+                    currentTotalSkills = stats.totalSkills
+                    loadedStatsEmail = normalizedEmail
+                    isDrawerStatsLoading = false
+                    hasDrawerStatsError = false
 
                     with(sharedPreferences.edit()) {
-                        putString(KEY_USER_PROFILE_IMAGE, user.profileImage ?: "")
-                        putInt(KEY_USER_TOTAL_TRADES, user.completedTrades)
-                        putFloat(KEY_USER_RATING, user.rating.toFloat())
-                        putInt(KEY_USER_POINTS, user.credits ?: 0)
+                        putInt(KEY_USER_TOTAL_TRADES, stats.totalTrades)
+                        putInt(KEY_USER_TOTAL_SKILLS, stats.totalSkills)
+                        putString(KEY_STATS_OWNER_EMAIL, normalizedEmail)
                         apply()
                     }
-
-                    loadProfileImage(user.profileImage ?: "")
-                    findViewById<TextView>(R.id.tvPoints).text = (user.credits ?: 0).toString()
-                    updateNavigationHeader(
-                        user.name,
-                        email,
-                        user.credits ?: 0,
-                        user.completedTrades,
-                        user.rating.toFloat(),
-                        sharedPreferences.getInt(KEY_USER_TOTAL_SKILLS, 0)
-                    )
+                    bindNavigationStats(isLoading = false, hasError = false)
+                }.onFailure {
+                    isDrawerStatsLoading = false
+                    val hasCachedFallback = sharedPreferences.getString(KEY_STATS_OWNER_EMAIL, null) == normalizedEmail
+                    hasDrawerStatsError = !hasCachedFallback && loadedStatsEmail != normalizedEmail
+                    bindNavigationStats(isLoading = false, hasError = hasDrawerStatsError)
+                }
+            } finally {
+                val shouldRefetch = pendingStatsRefresh &&
+                    sharedPreferences.getString(KEY_USER_EMAIL, null)?.trim() == normalizedEmail
+                pendingStatsRefresh = false
+                if (shouldRefetch) {
+                    refreshNavigationDrawerStats(normalizedEmail)
                 }
             }
+        }
     }
 
     private fun loadProfileImage(url: String) {
@@ -710,9 +858,23 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
         val pointsLabel = getString(R.string.points)
         headerView.findViewById<TextView>(R.id.tvNavUserPoints)?.text = "🪙 $points $pointsLabel"
 
-        headerView.findViewById<TextView>(R.id.nav_trades_value)?.text = totalTrades.toString()
-        headerView.findViewById<TextView>(R.id.nav_rating_value)?.text = String.format("%.1f", rating)
-        headerView.findViewById<TextView>(R.id.nav_skills_value)?.text = totalSkills.toString()
+        headerView.findViewById<TextView>(R.id.nav_trades_value)?.text =
+            UserStatsRepository.formatStatCount(totalTrades, isDrawerStatsLoading, hasDrawerStatsError)
+        headerView.findViewById<TextView>(R.id.nav_rating_value)?.text =
+            UserStatsRepository.formatRatingValue(rating)
+        headerView.findViewById<TextView>(R.id.nav_skills_value)?.text =
+            UserStatsRepository.formatStatCount(totalSkills, isDrawerStatsLoading, hasDrawerStatsError)
+    }
+
+    private fun bindNavigationStats(isLoading: Boolean, hasError: Boolean) {
+        val headerView = navigationView.getHeaderView(0) ?: return
+        headerView.findViewById<TextView>(R.id.nav_trades_value)?.text =
+            UserStatsRepository.formatStatCount(currentTotalTrades, isLoading, hasError)
+        headerView.findViewById<TextView>(R.id.nav_skills_value)?.text =
+            UserStatsRepository.formatStatCount(currentTotalSkills, isLoading, hasError)
+        val rating = sharedPreferences.getFloat(KEY_USER_RATING, 0.0f)
+        headerView.findViewById<TextView>(R.id.nav_rating_value)?.text =
+            UserStatsRepository.formatRatingValue(rating)
     }
 
     private fun updateGreetingMessage() {
@@ -769,6 +931,11 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
             .sortedByDescending { it.timestamp }
             .take(5)
         renderRecentSwaps(merged)
+        if (currentUserIdForSwaps.isNotBlank() &&
+            currentUserIdForSwaps != UserStatsRepository.PLACEHOLDER_EMAIL
+        ) {
+            refreshNavigationDrawerStats(currentUserIdForSwaps)
+        }
     }
 
     private fun renderRecentSwaps(swaps: List<Trade>) {
@@ -1014,6 +1181,12 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
     private fun currentDialogSecondaryBtnText(): Int = if (isDarkModeEnabled) darkTextPrimary else Color.parseColor(THEME_STEEL_BLUE)
 
     private fun logoutUser() {
+        statsFetchJob?.cancel()
+        pendingStatsRefresh = false
+        loadedStatsEmail = ""
+        userDocListener?.remove()
+        userDocListener = null
+        userDocListenerEmail = ""
         requesterSwapsListener?.remove()
         receiverSwapsListener?.remove()
         skillsCategoryListener?.remove()
@@ -1076,6 +1249,8 @@ class Home : BaseActivity(), NavigationView.OnNavigationItemSelectedListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        statsFetchJob?.cancel()
+        userDocListener?.remove()
         requesterSwapsListener?.remove()
         receiverSwapsListener?.remove()
         skillsCategoryListener?.remove()

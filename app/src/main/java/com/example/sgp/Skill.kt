@@ -27,6 +27,7 @@ data class Skill(
     // ─────────────────────────────────────────────────────────
     val userId: String = "",            // email of the uploader
     val userName: String = "",          // display name at upload time
+    val creatorUid: String = "",        // Firebase UID of uploader (optional; legacy docs default "")
 
     // ─────────────────────────────────────────────────────────
     // CORE METADATA (shared by all skill types)

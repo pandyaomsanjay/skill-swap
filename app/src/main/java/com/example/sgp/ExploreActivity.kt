@@ -64,7 +64,11 @@ class ExploreActivity : BaseActivity() {
 
     private var currentSourceTab = SkillSourceTab.ALL
     private val purchasedPlaylistIds = mutableSetOf<String>()
+    private val purchasedSkillIds = mutableSetOf<String>()
+    private val purchasedDemoPlaylistIds = mutableSetOf<String>()
     private var purchasedListener: ListenerRegistration? = null
+    private var purchasedSkillsListener: ListenerRegistration? = null
+    private var purchasedVideosListener: ListenerRegistration? = null
     private var currentUserEmail: String? = null
 
     private var resolvedUid: String? = null
@@ -188,6 +192,8 @@ class ExploreActivity : BaseActivity() {
             displayedSkills,
             currentUserEmail = currentUserEmail,
             purchasedPlaylistIds = purchasedPlaylistIds,
+            purchasedSkillIds = purchasedSkillIds,
+            purchasedDemoPlaylistIds = purchasedDemoPlaylistIds,
             liveProgressMap = liveProgressMap,
             isDarkMode = isDarkModeEnabled,
             onItemClick = { skill -> openSkill(skill) },
@@ -352,6 +358,38 @@ class ExploreActivity : BaseActivity() {
                 Log.d("ExploreActivity", "Loaded ${purchasedPlaylistIds.size} purchased playlists")
                 applyFilters()
             }
+
+        purchasedSkillsListener = db.collection("users").document(uid)
+            .collection("purchasedSkills")
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.e("ExploreActivity", "Purchased skills listener error", error)
+                    return@addSnapshotListener
+                }
+                purchasedSkillIds.clear()
+                snapshot?.documents?.forEach { doc ->
+                    if (doc.id != "_init") {
+                        purchasedSkillIds.add(doc.id)
+                    }
+                }
+                applyFilters()
+            }
+
+        purchasedVideosListener = db.collection("users").document(uid)
+            .collection("purchasedPlaylistVideos")
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.e("ExploreActivity", "Purchased videos listener error", error)
+                    return@addSnapshotListener
+                }
+                purchasedDemoPlaylistIds.clear()
+                snapshot?.documents?.forEach { doc ->
+                    if (doc.getString("videoId") == "demo") {
+                        doc.getString("playlistId")?.let { purchasedDemoPlaylistIds.add(it) }
+                    }
+                }
+                adapter.notifyDataSetChanged()
+            }
     }
 
     private fun listenForProgress(uid: String) {
@@ -486,7 +524,9 @@ class ExploreActivity : BaseActivity() {
         val sourceFiltered = if (currentSourceTab == SkillSourceTab.ALL) {
             categoryFiltered
         } else {
-            categoryFiltered.filter { skill -> purchasedPlaylistIds.contains(skill.id) }
+            categoryFiltered.filter { skill ->
+                purchasedPlaylistIds.contains(skill.id) || purchasedSkillIds.contains(skill.id)
+            }
         }
 
         val fullyFiltered = if (currentQuery.isBlank()) {
@@ -507,7 +547,7 @@ class ExploreActivity : BaseActivity() {
             if (FirebaseAuth.getInstance().currentUser == null) {
                 "Log in to see what you've purchased"
             } else {
-                "You haven't purchased any playlist with points yet"
+                "You haven't purchased any skills or playlists with points yet"
             }
         } else {
             "No skills found"
@@ -544,6 +584,8 @@ class ExploreActivity : BaseActivity() {
         listener?.remove()
         chatsListener?.remove()
         purchasedListener?.remove()
+        purchasedSkillsListener?.remove()
+        purchasedVideosListener?.remove()
         progressListener?.remove()
     }
 
@@ -551,19 +593,8 @@ class ExploreActivity : BaseActivity() {
     private fun openSkill(skill: Skill) {
         if (skill.skillType == "playlist") {
             openPlaylist(skill)
-        } else if (skill.skillType == "single" && !skill.videoUrl.isNullOrEmpty()) {
-            val intent = Intent(this, VideoPlayerActivity::class.java)
-            intent.putExtra("videoUrl", skill.videoUrl)
-            intent.putExtra("skillId", skill.id)
-            intent.putExtra("skillTitle", skill.title)
-            intent.putExtra("skillCategory", skill.category)
-            intent.putExtra("skillUserId", skill.userId)
-            intent.putExtra("skillUserName", skill.userName)
-            intent.putExtra("skillCredits", skill.credits)
-            intent.putExtra("skillDescription", skill.description)
-            startActivity(intent)
         } else {
-            Toast.makeText(this, "No video available", Toast.LENGTH_SHORT).show()
+            SkillDetailActivity.start(this, skill.id)
         }
     }
 
@@ -577,15 +608,115 @@ class ExploreActivity : BaseActivity() {
             Toast.makeText(this, "No demo available", Toast.LENGTH_SHORT).show()
             return
         }
+
+        val isOwnUpload = !currentUserEmail.isNullOrBlank() &&
+                currentUserEmail.equals(skill.userId, ignoreCase = true)
+        val demoPrice = skill.demoVideoCredits
+
+        if (demoPrice <= 0 || isOwnUpload ||
+            purchasedPlaylistIds.contains(skill.id) ||
+            purchasedDemoPlaylistIds.contains(skill.id)
+        ) {
+            launchDemoPlayer(skill, demoUrl)
+            return
+        }
+
+        val uid = resolvedUid ?: FirebaseAuth.getInstance().currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            Toast.makeText(this, "Please log in to unlock this demo video", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        PlaylistManager.hasPurchasedVideo(uid, skill.id, "demo") { purchased ->
+            runOnUiThread {
+                if (purchased) {
+                    purchasedDemoPlaylistIds.add(skill.id)
+                    launchDemoPlayer(skill, demoUrl)
+                } else {
+                    showExploreDemoPurchaseDialog(uid, skill, demoPrice, demoUrl)
+                }
+            }
+        }
+    }
+
+    private fun launchDemoPlayer(skill: Skill, demoUrl: String) {
         val intent = Intent(this, VideoPlayerActivity::class.java)
         intent.putExtra("videoUrl", demoUrl)
+        intent.putExtra("skillId", skill.id)
         intent.putExtra("skillTitle", "Preview: ${skill.title}")
         intent.putExtra("skillCategory", skill.category)
         intent.putExtra("skillUserId", skill.userId)
         intent.putExtra("skillUserName", skill.userName)
-        intent.putExtra("skillCredits", 0)
+        intent.putExtra("skillCredits", skill.demoVideoCredits)
         intent.putExtra("skillDescription", "Demo video for playlist")
+        intent.putExtra("playlistId", skill.id)
+        intent.putExtra("videoId", "demo")
+        intent.putExtra("totalVideos", 0)
         startActivity(intent)
+    }
+
+    private fun showExploreDemoPurchaseDialog(uid: String, skill: Skill, price: Int, demoUrl: String) {
+        db.collection("users").document(uid).get()
+            .addOnSuccessListener { doc ->
+                val balance = (doc.get("credits") as? Number)?.toInt() ?: 0
+                if (balance < price) {
+                    Toast.makeText(
+                        this,
+                        "Not enough credits. You have $balance, need $price.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@addOnSuccessListener
+                }
+
+                val root = dialogCard()
+                root.addView(dialogTitle("Unlock Demo Video?"))
+                root.addView(TextView(this).apply {
+                    text = "This preview costs $price credits (credited to ${skill.userName.ifBlank { skill.userId }}).\n\nYour balance: $balance credits"
+                    setTextColor(currentTextSecondary())
+                    textSize = 13.5f
+                    setPadding(0, dp(8), 0, dp(16))
+                })
+
+                val dialog = AlertDialog.Builder(this).setView(root).create()
+                dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                val btnCancel = pillButton("Cancel", currentSecondaryBtnBg(), currentSecondaryBtnText()).apply {
+                    setOnClickListener { dialog.dismiss() }
+                }
+                val btnBuy = pillButton("Buy for $price", Color.parseColor("#7C3AED"), Color.WHITE).apply {
+                    setOnClickListener {
+                        dialog.dismiss()
+                        PlaylistManager.purchaseVideo(
+                            uid = uid,
+                            playlistId = skill.id,
+                            videoId = "demo",
+                            price = price,
+                            videoTitle = "Demo: ${skill.title}",
+                            onSuccess = {
+                                runOnUiThread {
+                                    purchasedDemoPlaylistIds.add(skill.id)
+                                    adapter.notifyDataSetChanged()
+                                    Toast.makeText(this@ExploreActivity, "Demo unlocked!", Toast.LENGTH_SHORT).show()
+                                    launchDemoPlayer(skill, demoUrl)
+                                }
+                            },
+                            onFailure = { e ->
+                                runOnUiThread {
+                                    Toast.makeText(this@ExploreActivity, "Purchase failed: ${e.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        )
+                    }
+                }
+                row.addView(btnCancel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+                row.addView(btnBuy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                root.addView(row)
+                dialog.show()
+            }
+            .addOnFailureListener { e ->
+                Toast.makeText(this, "Failed to check balance: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
     }
 
     // ---------- Report dialog ----------
@@ -759,6 +890,8 @@ class ExploreActivity : BaseActivity() {
         private val skills: List<Skill>,
         private val currentUserEmail: String?,
         private val purchasedPlaylistIds: Set<String>,
+        private val purchasedSkillIds: Set<String>,
+        private val purchasedDemoPlaylistIds: Set<String>,
         private val liveProgressMap: Map<String, LiveProgress>,
         var isDarkMode: Boolean,
         private val onItemClick: (Skill) -> Unit,
@@ -939,6 +1072,10 @@ class ExploreActivity : BaseActivity() {
                 }
 
                 val isUnlockedForUser = isOwnUpload || isPurchased
+                val isDemoFreeOrUnlocked = isUnlockedForUser ||
+                        skill.demoVideoCredits <= 0 ||
+                        purchasedDemoPlaylistIds.contains(skill.id)
+                holder.tvBtnPreview.text = if (isDemoFreeOrUnlocked) "Preview" else "Demo (${skill.demoVideoCredits})"
 
                 if (isUnlockedForUser) {
                     holder.btnUnlock.visibility = View.GONE
@@ -968,8 +1105,18 @@ class ExploreActivity : BaseActivity() {
                 holder.tvCardProgressLabel.visibility = View.GONE
                 holder.progressIndicatorCard.visibility = View.GONE
 
-                holder.tvCredits.text = if (isOwnUpload) "Free • Your upload" else "${skill.credits} swaps"
-                holder.tvSwapsCount.text = "${skill.credits} swaps completed"
+                val isSkillPurchased = purchasedSkillIds.contains(skill.id)
+                holder.tvCredits.text = when {
+                    isOwnUpload -> "Free • Your upload"
+                    isSkillPurchased -> "✓ Unlocked"
+                    skill.credits <= 0 -> "Free"
+                    else -> "${skill.credits} credits"
+                }
+                holder.tvSwapsCount.text = when {
+                    skill.accessCount > 0 -> "${skill.accessCount} unlocked"
+                    skill.displayDuration != "—" -> skill.displayDuration
+                    else -> skill.category
+                }
             }
 
             holder.itemView.setOnClickListener { onItemClick(skill) }

@@ -69,7 +69,7 @@
             android:id="@+id/cardStats"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="20dp"
+            android:layout_marginBottom="12dp"
             app:cardCornerRadius="20dp"
             app:cardElevation="0dp"
             app:cardBackgroundColor="#FFFFFF"
@@ -104,6 +104,90 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
+        <!-- Creator Earnings Summary Card -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardCreatorEarnings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="14dp"
+            app:cardCornerRadius="18dp"
+            app:cardElevation="0dp"
+            app:cardBackgroundColor="#FFFFFF"
+            app:strokeWidth="1dp"
+            app:strokeColor="#D2C1B6"
+            android:clickable="true"
+            android:focusable="true">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <TextView
+                        android:id="@+id/tvCreatorEarningsTitle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Creator Earnings"
+                        android:textColor="#1B3C53"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvCreatorTotalEarned"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="0 Credits"
+                        android:textColor="#2E7D32"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tvCreatorPurchasesCount"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="0 successful purchases"
+                    android:textColor="#456882"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="horizontal">
+
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:gravity="center">
+                        <TextView android:id="@+id/tvEarnSkillsVal" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="+0" android:textColor="#1B3C53" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/tvEarnSkillsLbl" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Skills" android:textColor="#456882" android:textSize="11sp" />
+                    </LinearLayout>
+
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:gravity="center">
+                        <TextView android:id="@+id/tvEarnVideosVal" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="+0" android:textColor="#1B3C53" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/tvEarnVideosLbl" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Videos" android:textColor="#456882" android:textSize="11sp" />
+                    </LinearLayout>
+
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:gravity="center">
+                        <TextView android:id="@+id/tvEarnPlaylistsVal" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="+0" android:textColor="#1B3C53" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/tvEarnPlaylistsLbl" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Playlists" android:textColor="#456882" android:textSize="11sp" />
+                    </LinearLayout>
+
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" android:gravity="center">
+                        <TextView android:id="@+id/tvEarnDemosVal" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="+0" android:textColor="#1B3C53" android:textSize="13sp" android:textStyle="bold" />
+                        <TextView android:id="@+id/tvEarnDemosLbl" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Demos" android:textColor="#456882" android:textSize="11sp" />
+                    </LinearLayout>
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <HorizontalScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -118,9 +202,10 @@
                 app:selectionRequired="true">
 
                 <com.google.android.material.chip.Chip android:id="@+id/chipPtsAll" style="@style/Widget.MaterialComponents.Chip.Choice" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="All" android:checked="true" />
+                <com.google.android.material.chip.Chip android:id="@+id/chipPtsCreatorEarnings" style="@style/Widget.MaterialComponents.Chip.Choice" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Creator Earnings" />
                 <com.google.android.material.chip.Chip android:id="@+id/chipPtsEarned" style="@style/Widget.MaterialComponents.Chip.Choice" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Earned" />
                 <com.google.android.material.chip.Chip android:id="@+id/chipPtsSpent" style="@style/Widget.MaterialComponents.Chip.Choice" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Spent" />
-                <com.google.android.material.chip.Chip android:id="@+id/chipPtsPurchases" style="@style/Widget.MaterialComponents.Chip.Choice" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Purchases" />
+                <com.google.android.material.chip.Chip android:id="@+id/chipPtsPurchases" style="@style/Widget.MaterialComponents.Chip.Choice" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Top-Ups" />
             </com.google.android.material.chip.ChipGroup>
         </HorizontalScrollView>
 

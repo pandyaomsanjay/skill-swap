@@ -48,10 +48,12 @@ class PointsTransactionsActivity : BaseActivity() {
     // Stores the raw data for demo transactions so we can show details in the dialog
     private val rawDemoData = mutableMapOf<String, Map<String, Any>>()
 
-    private var pointsFilter = 0 // 0 = All, 1 = Earned, 2 = Spent, 3 = Purchases
+    private var pointsFilter = 0 // 0 = All, 1 = Earned, 2 = Spent, 3 = Purchases, 4 = Creator Earnings
+    private var liveUserCredits: Int? = null
 
     private var txListener: ListenerRegistration? = null
     private var demoListener: ListenerRegistration? = null
+    private var userBalanceListener: ListenerRegistration? = null
 
     private lateinit var root: View
     private lateinit var headerBar: View
@@ -59,6 +61,18 @@ class PointsTransactionsActivity : BaseActivity() {
     private lateinit var ivBackIcon: ImageView
     private lateinit var tvTitle: TextView
     private lateinit var cardStats: MaterialCardView
+    private lateinit var cardCreatorEarnings: MaterialCardView
+    private lateinit var tvCreatorEarningsTitle: TextView
+    private lateinit var tvCreatorTotalEarned: TextView
+    private lateinit var tvCreatorPurchasesCount: TextView
+    private lateinit var tvEarnSkillsVal: TextView
+    private lateinit var tvEarnVideosVal: TextView
+    private lateinit var tvEarnPlaylistsVal: TextView
+    private lateinit var tvEarnDemosVal: TextView
+    private lateinit var tvEarnSkillsLbl: TextView
+    private lateinit var tvEarnVideosLbl: TextView
+    private lateinit var tvEarnPlaylistsLbl: TextView
+    private lateinit var tvEarnDemosLbl: TextView
     private lateinit var chipGroupPoints: ChipGroup
     private lateinit var rvPoints: RecyclerView
     private lateinit var tvEmpty: TextView
@@ -102,6 +116,7 @@ class PointsTransactionsActivity : BaseActivity() {
         super.onDestroy()
         txListener?.remove()
         demoListener?.remove()
+        userBalanceListener?.remove()
     }
 
     private fun bindViews() {
@@ -111,9 +126,25 @@ class PointsTransactionsActivity : BaseActivity() {
         ivBackIcon = findViewById(R.id.ivBackIcon)
         tvTitle = findViewById(R.id.tvTitle)
         cardStats = findViewById(R.id.cardStats)
+        cardCreatorEarnings = findViewById(R.id.cardCreatorEarnings)
+        tvCreatorEarningsTitle = findViewById(R.id.tvCreatorEarningsTitle)
+        tvCreatorTotalEarned = findViewById(R.id.tvCreatorTotalEarned)
+        tvCreatorPurchasesCount = findViewById(R.id.tvCreatorPurchasesCount)
+        tvEarnSkillsVal = findViewById(R.id.tvEarnSkillsVal)
+        tvEarnVideosVal = findViewById(R.id.tvEarnVideosVal)
+        tvEarnPlaylistsVal = findViewById(R.id.tvEarnPlaylistsVal)
+        tvEarnDemosVal = findViewById(R.id.tvEarnDemosVal)
+        tvEarnSkillsLbl = findViewById(R.id.tvEarnSkillsLbl)
+        tvEarnVideosLbl = findViewById(R.id.tvEarnVideosLbl)
+        tvEarnPlaylistsLbl = findViewById(R.id.tvEarnPlaylistsLbl)
+        tvEarnDemosLbl = findViewById(R.id.tvEarnDemosLbl)
         chipGroupPoints = findViewById(R.id.chipGroupPoints)
         rvPoints = findViewById(R.id.rvPoints)
         tvEmpty = findViewById(R.id.tvEmpty)
+
+        cardCreatorEarnings.setOnClickListener {
+            findViewById<Chip>(R.id.chipPtsCreatorEarnings)?.isChecked = true
+        }
     }
 
     private fun setupLists() {
@@ -131,6 +162,7 @@ class PointsTransactionsActivity : BaseActivity() {
                 R.id.chipPtsEarned -> 1
                 R.id.chipPtsSpent -> 2
                 R.id.chipPtsPurchases -> 3
+                R.id.chipPtsCreatorEarnings -> 4
                 else -> 0
             }
             refresh()
@@ -139,6 +171,8 @@ class PointsTransactionsActivity : BaseActivity() {
 
     private fun listenForTransactions() {
         if (userEmail.isBlank() && userUid.isBlank()) return
+
+        listenForLiveUserBalance()
 
         val normalId = if (userEmail.isNotBlank()) userEmail else userUid
         txListener = db.collection("transactions")
@@ -205,6 +239,37 @@ class PointsTransactionsActivity : BaseActivity() {
             }
     }
 
+    private fun listenForLiveUserBalance() {
+        userBalanceListener?.remove()
+        if (userUid.isNotBlank()) {
+            userBalanceListener = db.collection("users").document(userUid)
+                .addSnapshotListener { snap, err ->
+                    if (err == null && snap != null && snap.exists() && snap.contains("credits")) {
+                        val bal = (snap.get("credits") as? Number)?.toInt() ?: 0
+                        liveUserCredits = bal
+                        prefs.edit().putInt(Home.KEY_USER_POINTS, bal).apply()
+                        updateStats()
+                    } else if (userEmail.isNotBlank()) {
+                        listenForLiveBalanceByEmail()
+                    }
+                }
+        } else if (userEmail.isNotBlank()) {
+            listenForLiveBalanceByEmail()
+        }
+    }
+
+    private fun listenForLiveBalanceByEmail() {
+        userBalanceListener?.remove()
+        userBalanceListener = db.collection("users").whereEqualTo("email", userEmail).limit(1)
+            .addSnapshotListener { snap, err ->
+                if (err != null || snap == null || snap.isEmpty) return@addSnapshotListener
+                val bal = (snap.documents[0].get("credits") as? Number)?.toInt() ?: 0
+                liveUserCredits = bal
+                prefs.edit().putInt(Home.KEY_USER_POINTS, bal).apply()
+                updateStats()
+            }
+    }
+
     private fun mergeAndRefresh() {
         allTransactions = (normalTransactions + demoTransactions)
             .distinctBy { it.id }
@@ -221,6 +286,7 @@ class PointsTransactionsActivity : BaseActivity() {
             1 -> allTransactions.filter { it.amount > 0 && !demoIds.contains(it.id) }
             2 -> allTransactions.filter { it.amount < 0 }
             3 -> allTransactions.filter { demoIds.contains(it.id) }
+            4 -> allTransactions.filter { it.isCreatorEarning }
             else -> allTransactions
         }
 
@@ -240,18 +306,35 @@ class PointsTransactionsActivity : BaseActivity() {
         }
 
         updateStats()
+        updateCreatorEarningsCard()
     }
 
     private fun updateStats() {
         val earned = allTransactions.filter { it.amount > 0 }.sumOf { it.amount }
         val spent = allTransactions.filter { it.amount < 0 }.sumOf { -it.amount }
+        val balance = liveUserCredits ?: prefs.getInt(Home.KEY_USER_POINTS, 0)
 
-        findViewById<TextView>(R.id.tvStat1Value).text = prefs.getInt(Home.KEY_USER_POINTS, 0).toString()
+        findViewById<TextView>(R.id.tvStat1Value).text = balance.toString()
         findViewById<TextView>(R.id.tvStat1Label).text = "Balance"
         findViewById<TextView>(R.id.tvStat2Value).text = "+$earned"
         findViewById<TextView>(R.id.tvStat2Label).text = "Earned"
         findViewById<TextView>(R.id.tvStat3Value).text = "-$spent"
         findViewById<TextView>(R.id.tvStat3Label).text = "Spent"
+    }
+
+    private fun updateCreatorEarningsCard() {
+        if (!::tvCreatorTotalEarned.isInitialized) return
+        val summary = PurchaseLogic.summarizeCreatorEarnings(allTransactions)
+        tvCreatorTotalEarned.text = "${summary.totalEarned} Credits"
+        tvCreatorPurchasesCount.text = if (summary.totalPurchases == 1) {
+            "1 successful purchase"
+        } else {
+            "${summary.totalPurchases} successful purchases"
+        }
+        tvEarnSkillsVal.text = "+${summary.skillEarnings}"
+        tvEarnVideosVal.text = "+${summary.videoEarnings}"
+        tvEarnPlaylistsVal.text = "+${summary.playlistEarnings}"
+        tvEarnDemosVal.text = "+${summary.demoEarnings}"
     }
 
     // ---------------------------------------------------------------------
@@ -326,7 +409,22 @@ class PointsTransactionsActivity : BaseActivity() {
             })
         }
 
-        addDetailRow("Description", tx.title)
+        addDetailRow("Description", tx.displayTitle)
+        if (tx.purchaseType.isNotBlank()) {
+            addDetailRow("Purchase Type", tx.purchaseTypeLabel)
+        }
+        if (tx.contentTitle.isNotBlank()) {
+            addDetailRow("Content", tx.contentTitle)
+        }
+        if (tx.isCreatorEarning && (tx.buyerName.isNotBlank() || tx.buyerId.isNotBlank())) {
+            addDetailRow("Buyer", tx.buyerName.ifBlank { tx.buyerId })
+        }
+        if (tx.isBuyerPurchase && (tx.creatorName.isNotBlank() || tx.creatorId.isNotBlank())) {
+            addDetailRow("Creator", tx.creatorName.ifBlank { tx.creatorId })
+        }
+        if (tx.status.isNotBlank() && !rawDemoData.containsKey(tx.id)) {
+            addDetailRow("Status", tx.status.replaceFirstChar { it.uppercase() })
+        }
         addDetailRow("Date", dateStr)
         addDetailRow("Transaction ID", tx.id)
 
@@ -381,10 +479,19 @@ class PointsTransactionsActivity : BaseActivity() {
         findViewById<View>(R.id.divider1).setBackgroundColor(p.cardStroke)
         findViewById<View>(R.id.divider2).setBackgroundColor(p.cardStroke)
 
+        cardCreatorEarnings.setCardBackgroundColor(p.cardBg)
+        cardCreatorEarnings.strokeColor = p.cardStroke
+        tvCreatorEarningsTitle.setTextColor(p.textPrimary)
+        tvCreatorTotalEarned.setTextColor(p.positive)
+        tvCreatorPurchasesCount.setTextColor(p.textSecondary)
+        listOf(tvEarnSkillsVal, tvEarnVideosVal, tvEarnPlaylistsVal, tvEarnDemosVal).forEach { it.setTextColor(p.textPrimary) }
+        listOf(tvEarnSkillsLbl, tvEarnVideosLbl, tvEarnPlaylistsLbl, tvEarnDemosLbl).forEach { it.setTextColor(p.textSecondary) }
+
         listOf(R.id.tvStat1Value, R.id.tvStat2Value, R.id.tvStat3Value).forEach { findViewById<TextView>(it).setTextColor(p.textPrimary) }
         listOf(R.id.tvStat1Label, R.id.tvStat2Label, R.id.tvStat3Label).forEach { findViewById<TextView>(it).setTextColor(p.textSecondary) }
 
-        listOf(R.id.chipPtsAll, R.id.chipPtsEarned, R.id.chipPtsSpent, R.id.chipPtsPurchases).forEach { id -> findViewById<Chip>(id)?.let { themeChip(it) } }
+        listOf(R.id.chipPtsAll, R.id.chipPtsCreatorEarnings, R.id.chipPtsEarned, R.id.chipPtsSpent, R.id.chipPtsPurchases)
+            .forEach { id -> findViewById<Chip>(id)?.let { themeChip(it) } }
         tvEmpty.setTextColor(p.textSecondary)
 
         window.setBackgroundDrawable(ColorDrawable(p.screenBg))

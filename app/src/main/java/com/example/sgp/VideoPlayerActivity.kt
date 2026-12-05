@@ -147,7 +147,6 @@ class VideoPlayerActivity : BaseActivity() {
         mediaController = MediaController(this)
         mediaController.setAnchorView(videoView)
         videoView.setMediaController(mediaController)
-        videoView.setVideoURI(Uri.parse(videoUrl))
 
         videoView.setOnPreparedListener { mp ->
             progressBar.visibility = View.GONE
@@ -174,6 +173,121 @@ class VideoPlayerActivity : BaseActivity() {
             handler.postDelayed({
                 markProgressIfNeeded()
             }, 500)
+        }
+
+        verifyAccessThenStartPlayback(videoUrl)
+    }
+
+    private fun verifyAccessThenStartPlayback(videoUrl: String) {
+        val targetSkillId = playlistId?.takeIf { it.isNotBlank() } ?: skillId
+        val authUser = FirebaseAuth.getInstance().currentUser
+        val myEmail = authUser?.email.orEmpty()
+
+        // Non-skill videos (e.g. trade chat attachments) or owner's own uploads play directly
+        if (targetSkillId.isBlank() || (myEmail.isNotBlank() && myEmail.equals(skillUserId, ignoreCase = true))) {
+            videoView.setVideoURI(Uri.parse(videoUrl))
+            return
+        }
+
+        val currentUid = authUser?.uid
+        if (currentUid.isNullOrBlank()) {
+            db.collection("skills").document(targetSkillId).get()
+                .addOnSuccessListener { doc ->
+                    val s = doc.toObject(Skill::class.java)
+                    val requiredPrice = resolveRequiredPrice(s)
+                    if (requiredPrice <= 0) {
+                        videoView.setVideoURI(Uri.parse(videoUrl))
+                    } else {
+                        Toast.makeText(this, "Please log in and purchase to watch", Toast.LENGTH_LONG).show()
+                        finish()
+                    }
+                }
+                .addOnFailureListener {
+                    Toast.makeText(this, "Unable to verify access", Toast.LENGTH_SHORT).show()
+                    finish()
+                }
+            return
+        }
+
+        // Check admin OR ownership against Firestore before streaming
+        db.collection("users").document(currentUid).get()
+            .addOnSuccessListener { userDoc ->
+                if (userDoc.getString("userType") == "admin") {
+                    videoView.setVideoURI(Uri.parse(videoUrl))
+                    return@addOnSuccessListener
+                }
+                db.collection("skills").document(targetSkillId).get()
+                    .addOnSuccessListener { skillDoc ->
+                        val s = skillDoc.toObject(Skill::class.java)?.apply { id = skillDoc.id }
+                        if (s == null) {
+                            Toast.makeText(this, "Content unavailable", Toast.LENGTH_SHORT).show()
+                            finish()
+                            return@addOnSuccessListener
+                        }
+                        if (s.isOwnedBy(myEmail) || (s.creatorUid.isNotBlank() && s.creatorUid == currentUid)) {
+                            videoView.setVideoURI(Uri.parse(videoUrl))
+                            return@addOnSuccessListener
+                        }
+                        val requiredPrice = resolveRequiredPrice(s)
+                        if (requiredPrice <= 0) {
+                            videoView.setVideoURI(Uri.parse(videoUrl))
+                            return@addOnSuccessListener
+                        }
+
+                        val pid = playlistId
+                        val vid = videoId
+                        if (!pid.isNullOrBlank() && !vid.isNullOrBlank()) {
+                            PlaylistManager.hasPurchased(currentUid, pid) { fullOwned ->
+                                if (fullOwned) {
+                                    runOnUiThread { videoView.setVideoURI(Uri.parse(videoUrl)) }
+                                } else {
+                                    PlaylistManager.hasPurchasedVideo(currentUid, pid, vid) { vidOwned ->
+                                        runOnUiThread {
+                                            if (vidOwned) {
+                                                videoView.setVideoURI(Uri.parse(videoUrl))
+                                            } else {
+                                                Toast.makeText(this, "Purchase required to watch ($requiredPrice credits)", Toast.LENGTH_LONG).show()
+                                                PlaylistActivity.start(this, pid)
+                                                finish()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            PlaylistManager.hasPurchasedSkill(currentUid, targetSkillId) { skillOwned ->
+                                runOnUiThread {
+                                    if (skillOwned) {
+                                        videoView.setVideoURI(Uri.parse(videoUrl))
+                                    } else {
+                                        Toast.makeText(this, "Purchase required to watch ($requiredPrice credits)", Toast.LENGTH_LONG).show()
+                                        SkillDetailActivity.start(this, targetSkillId)
+                                        finish()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .addOnFailureListener {
+                        Toast.makeText(this, "Unable to verify content access", Toast.LENGTH_SHORT).show()
+                        finish()
+                    }
+            }
+            .addOnFailureListener {
+                Toast.makeText(this, "Unable to verify account", Toast.LENGTH_SHORT).show()
+                finish()
+            }
+    }
+
+    private fun resolveRequiredPrice(skill: Skill?): Int {
+        if (skill == null) return 0
+        val pid = playlistId
+        val vid = videoId
+        return when {
+            !pid.isNullOrBlank() && vid == "demo" -> skill.demoVideoCredits
+            !pid.isNullOrBlank() && !vid.isNullOrBlank() -> skill.creditsForVideo(vid)
+            skill.skillType == Skill.TYPE_SINGLE || skill.skillType == Skill.TYPE_RESOURCE -> skill.credits
+            else -> 0
         }
     }
 

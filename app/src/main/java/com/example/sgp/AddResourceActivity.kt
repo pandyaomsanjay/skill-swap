@@ -343,6 +343,7 @@ class AddResourceActivity : BaseActivity() {
                     id = docRef.id,
                     userId = email,
                     userName = name.ifBlank { email },
+                    creatorUid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty(),
                     title = title,
                     description = description,
                     category = category,

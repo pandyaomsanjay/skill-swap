@@ -2,15 +2,271 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Common auth helpers
+    // ═══════════════════════════════════════════════════════════════
+    // COMMON AUTH & ADMIN HELPERS
+    // ═══════════════════════════════════════════════════════════════
+
     function isAuthenticated() {
       return request.auth != null;
     }
 
     function isUserEmail(email) {
-      return isAuthenticated() && (
-        request.auth.token.email.lower() == email.lower()
+      return isAuthenticated() &&
+        email is string &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == email.lower();
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.userType == 'admin';
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // CONTENT PURCHASES & CREATOR EARNINGS ENFORCEMENT
+    // ═══════════════════════════════════════════════════════════════
+
+    function validPurchasePrice(skill, purchaseType, videoId, pointsPaid) {
+      return pointsPaid is int && pointsPaid > 0 && (
+        (purchaseType == 'FULL_PLAYLIST' &&
+          skill.skillType == 'playlist' &&
+          pointsPaid == skill.credits) ||
+        (purchaseType == 'INDIVIDUAL_SKILL' &&
+          (skill.skillType == 'single' || skill.skillType == 'resource') &&
+          pointsPaid == skill.credits) ||
+        (purchaseType == 'DEMO_VIDEO' &&
+          skill.skillType == 'playlist' &&
+          videoId == 'demo' &&
+          skill.demoVideoCredits is int &&
+          skill.demoVideoCredits > 0 &&
+          pointsPaid == skill.demoVideoCredits) ||
+        (purchaseType == 'INDIVIDUAL_VIDEO' &&
+          skill.skillType == 'playlist' &&
+          videoId != '' &&
+          videoId != 'demo' &&
+          !exists(/databases/$(database)/documents/users/$(request.auth.uid)/purchasedPlaylists/$(skill.id)) &&
+          (!('videoPrices' in skill) || skill.videoPrices == null || skill.videoPrices[videoId] == pointsPaid))
       );
+    }
+
+    match /contentPurchases/{purchaseId} {
+      function isValidContentPurchaseCreate() {
+        let skill = get(/databases/$(database)/documents/skills/$(request.resource.data.contentId)).data;
+        let buyerBefore = get(/databases/$(database)/documents/users/$(request.resource.data.buyerDocId)).data;
+        let buyerAfter = getAfter(/databases/$(database)/documents/users/$(request.resource.data.buyerDocId)).data;
+        let creatorBefore = get(/databases/$(database)/documents/users/$(request.resource.data.creatorDocId)).data;
+        let creatorAfter = getAfter(/databases/$(database)/documents/users/$(request.resource.data.creatorDocId)).data;
+        let pts = request.resource.data.pointsPaid;
+        let pType = request.resource.data.purchaseType;
+        return (!('isActive' in skill) || skill.isActive != false)
+          && (!('isDeleted' in skill) || skill.isDeleted != true)
+          && request.resource.data.creatorId.lower() == skill.userId.lower()
+          && creatorBefore.email.lower() == skill.userId.lower()
+          && !isUserEmail(skill.userId)
+          && validPurchasePrice(skill, pType, request.resource.data.videoId, pts)
+          && (
+            (pType == 'FULL_PLAYLIST' && purchaseId == ('full_' + request.auth.uid + '_' + request.resource.data.contentId)) ||
+            (pType == 'INDIVIDUAL_SKILL' && purchaseId == ('skill_' + request.auth.uid + '_' + request.resource.data.contentId)) ||
+            (pType == 'DEMO_VIDEO' && purchaseId == ('demo_' + request.auth.uid + '_' + request.resource.data.contentId)) ||
+            (pType == 'INDIVIDUAL_VIDEO' && purchaseId == ('video_' + request.auth.uid + '_' + request.resource.data.contentId + '__' + request.resource.data.videoId))
+          )
+          && buyerAfter.credits == buyerBefore.credits - pts
+          && buyerAfter.credits >= 0
+          && creatorAfter.credits == creatorBefore.credits + pts
+          && existsAfter(/databases/$(database)/documents/transactions/$(purchaseId + '_SPENT'))
+          && existsAfter(/databases/$(database)/documents/transactions/$(purchaseId + '_EARNED'));
+      }
+
+      allow read: if isAuthenticated() && (
+        request.auth.uid == resource.data.buyerUid ||
+        isUserEmail(resource.data.buyerId) ||
+        isUserEmail(resource.data.creatorId) ||
+        isAdmin()
+      );
+
+      allow create: if isAuthenticated()
+        && request.resource.data.buyerUid == request.auth.uid
+        && isUserEmail(request.resource.data.buyerId)
+        && request.resource.data.status == 'COMPLETED'
+        && request.resource.data.buyerDocId != request.resource.data.creatorDocId
+        && exists(/databases/$(database)/documents/skills/$(request.resource.data.contentId))
+        && isValidContentPurchaseCreate();
+
+      // Only admin refunds may transition COMPLETED -> REFUNDED
+      allow update: if isAdmin()
+        && resource.data.status == 'COMPLETED'
+        && request.resource.data.status == 'REFUNDED';
+
+      allow delete: if false;
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // TRANSACTIONS LEDGER
+    // ═══════════════════════════════════════════════════════════════
+
+    match /transactions/{txId} {
+      function isValidPurchaseTx() {
+        let cp = getAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.purchaseId)).data;
+        return cp.buyerUid == request.auth.uid && (
+          (request.resource.data.role == 'BUYER'
+            && txId == (cp.purchaseId + '_SPENT')
+            && request.resource.data.amount == -cp.pointsPaid
+            && isUserEmail(request.resource.data.userId)) ||
+          (request.resource.data.role == 'CREATOR'
+            && txId == (cp.purchaseId + '_EARNED')
+            && request.resource.data.amount == cp.pointsPaid
+            && request.resource.data.userId.lower() == cp.creatorId.lower()
+            && request.resource.data.creatorId.lower() == cp.creatorId.lower())
+        );
+      }
+
+      function isValidTradeTx() {
+        let tr = get(/databases/$(database)/documents/trades/$(request.resource.data.tradeId)).data;
+        return isUserEmail(tr.requesterId) || isUserEmail(tr.receiverId);
+      }
+
+      allow read: if isAuthenticated() && (
+        isUserEmail(resource.data.userId) ||
+        isUserEmail(resource.data.creatorId) ||
+        isUserEmail(resource.data.buyerId) ||
+        isAdmin()
+      );
+
+      allow create: if isAuthenticated() && (
+        isAdmin() ||
+        (
+          request.resource.data.role in ['BUYER', 'CREATOR']
+          && request.resource.data.purchaseId is string
+          && existsAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.purchaseId))
+          && isValidPurchaseTx()
+        ) ||
+        (
+          request.resource.data.tradeId is string
+          && request.resource.data.tradeId != ''
+          && exists(/databases/$(database)/documents/trades/$(request.resource.data.tradeId))
+          && isValidTradeTx()
+        )
+      );
+
+      // Only admins can update (e.g., mark REFUNDED); edits/deletes by regular users forbidden
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // USERS & OWNERSHIP SUBCOLLECTIONS
+    // ═══════════════════════════════════════════════════════════════
+
+    match /users/{userId} {
+      function isValidPurchaseUserUpdate() {
+        let cp = getAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.lastPurchaseId)).data;
+        return cp.buyerUid == request.auth.uid
+          && cp.status == 'COMPLETED'
+          && (
+            (userId == cp.buyerDocId && request.resource.data.credits == resource.data.credits - cp.pointsPaid && request.resource.data.credits >= 0) ||
+            (userId == cp.creatorDocId && request.resource.data.credits == resource.data.credits + cp.pointsPaid && resource.data.email.lower() == cp.creatorId.lower())
+          );
+      }
+
+      function isPlaylistRewardUpdate() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['credits', 'completedPlaylistCount', 'lastRewardedCount'])
+          && request.resource.data.completedPlaylistCount == resource.data.completedPlaylistCount + 1
+          && request.resource.data.completedPlaylistCount >= 2
+          && request.resource.data.completedPlaylistCount % 2 == 0
+          && request.resource.data.credits == resource.data.credits + 500;
+      }
+
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+
+      allow update: if isAuthenticated() && (
+        isAdmin() ||
+        (
+          'lastPurchaseId' in request.resource.data
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['credits', 'lastPurchaseId'])
+          && existsAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.lastPurchaseId))
+          && isValidPurchaseUserUpdate()
+        ) ||
+        // Self-updates that do NOT artificially inflate credits (except playlist completion reward)
+        (
+          (request.auth.uid == userId || isUserEmail(resource.data.email))
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['credits']) ||
+            request.resource.data.credits <= resource.data.credits ||
+            isPlaylistRewardUpdate()
+          )
+        ) ||
+        // Non-self credit transfers (e.g. trade completion) and social follow / trade counters
+        (
+          !isUserEmail(resource.data.email)
+          && request.auth.uid != userId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['credits'])
+          && request.resource.data.credits > resource.data.credits
+        ) ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followersCount', 'followingCount', 'completedTrades', 'firebaseUid'])
+      );
+
+      allow delete: if isAdmin();
+
+      match /purchasedPlaylists/{playlistId} {
+        function isValidPlaylistOwnership() {
+          let cp = getAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.purchaseId)).data;
+          return cp.buyerUid == request.auth.uid
+            && cp.contentId == playlistId
+            && cp.purchaseType == 'FULL_PLAYLIST'
+            && cp.pointsPaid == request.resource.data.creditsPaid;
+        }
+
+        allow read: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+        allow create: if isAuthenticated()
+          && request.auth.uid == userId
+          && existsAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.purchaseId))
+          && isValidPlaylistOwnership();
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+
+      match /purchasedPlaylistVideos/{docId} {
+        function isValidVideoOwnership() {
+          let cp = getAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.purchaseId)).data;
+          return cp.buyerUid == request.auth.uid
+            && cp.contentId == request.resource.data.playlistId
+            && cp.videoId == request.resource.data.videoId
+            && (cp.purchaseType == 'INDIVIDUAL_VIDEO' || cp.purchaseType == 'DEMO_VIDEO')
+            && cp.pointsPaid == request.resource.data.creditsPaid;
+        }
+
+        allow read: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+        allow create: if isAuthenticated()
+          && request.auth.uid == userId
+          && existsAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.purchaseId))
+          && isValidVideoOwnership();
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+
+      match /purchasedSkills/{skillId} {
+        function isValidSkillOwnership() {
+          let cp = getAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.purchaseId)).data;
+          return cp.buyerUid == request.auth.uid
+            && cp.contentId == skillId
+            && cp.purchaseType == 'INDIVIDUAL_SKILL'
+            && cp.pointsPaid == request.resource.data.creditsPaid;
+        }
+
+        allow read: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+        allow create: if isAuthenticated()
+          && request.auth.uid == userId
+          && existsAfter(/databases/$(database)/documents/contentPurchases/$(request.resource.data.purchaseId))
+          && isValidSkillOwnership();
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+
+      match /playlistProgress/{playlistId} {
+        allow read, write: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+      }
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -18,9 +274,12 @@ service cloud.firestore {
     // ═══════════════════════════════════════════════════════════════
 
     match /trades/{tradeId} {
-      // Participant check for trade document
       allow read: if isAuthenticated() && (
-        isUserEmail(resource.data.requesterId) || isUserEmail(resource.data.receiverId)
+        isUserEmail(resource.data.requesterId) || isUserEmail(resource.data.receiverId) || isAdmin()
+      );
+      allow create: if isAuthenticated() && isUserEmail(request.resource.data.requesterId);
+      allow update: if isAuthenticated() && (
+        isUserEmail(resource.data.requesterId) || isUserEmail(resource.data.receiverId) || isAdmin()
       );
 
       // ── Dedicated Trade Chat Messages Subcollection ──
@@ -40,46 +299,79 @@ service cloud.firestore {
         }
 
         function isChatUnexpired(trade) {
-          // Rule 8 & 9: Server-side authoritative deadline calculation
           return !('chatClosingDeadline' in trade) || (request.time.toMillis() <= trade.chatClosingDeadline);
         }
 
-        // Rule 1 & 4: Only authorized trade participants can access;
-        // previously shared messages remain readable after expiry.
         allow read: if isTradeParticipant();
 
-        // Rule 2 & 3: Messages can only be sent while trade is active and chat window is unexpired.
         allow create: if isTradeParticipant()
           && isUserEmail(request.resource.data.senderId)
           && isTradeActive(getTradeData())
           && isChatUnexpired(getTradeData());
 
-        // Rule 6: Editing and deleting existing messages are strictly forbidden.
         allow update, delete: if false;
       }
     }
 
-    // Skills collection
+    // ═══════════════════════════════════════════════════════════════
+    // SKILLS COLLECTION
+    // ═══════════════════════════════════════════════════════════════
+
     match /skills/{skillId} {
       allow read: if true;
-      allow create: if isAuthenticated();
-      allow update, delete: if isAuthenticated() && (
-        isUserEmail(resource.data.userId)
+      allow create: if isAuthenticated() && isUserEmail(request.resource.data.userId);
+      allow update: if isAuthenticated() && (
+        isUserEmail(resource.data.userId) ||
+        isAdmin() ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['accessCount']) &&
+          request.resource.data.accessCount == resource.data.accessCount + 1
+        )
       );
+      allow delete: if isAuthenticated() && (isUserEmail(resource.data.userId) || isAdmin());
     }
 
-    // Users collection
-    match /users/{userId} {
-      allow read: if isAuthenticated();
-      allow write: if isAuthenticated();
+    // ═══════════════════════════════════════════════════════════════
+    // OTHER EXISTING APP COLLECTIONS
+    // ═══════════════════════════════════════════════════════════════
+
+    match /notifications/{notifId} {
+      allow read, update, delete: if isAuthenticated() && (isUserEmail(resource.data.userId) || isAdmin());
+      allow create: if isAuthenticated();
     }
 
-    // General user-to-user chats
     match /chats/{chatId} {
       allow read, write: if isAuthenticated();
       match /messages/{msgId} {
         allow read, write: if isAuthenticated();
       }
+    }
+
+    match /reports/{reportId} {
+      allow read, update: if isAuthenticated();
+      allow create: if isAuthenticated();
+    }
+
+    match /content_feedback/{feedbackId} {
+      allow read, create: if isAuthenticated();
+    }
+
+    match /feedback/{feedbackId} {
+      allow read, create, update: if isAuthenticated();
+    }
+
+    match /follows/{followId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    match /creditPackages/{pkgId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /demoTransactions/{txId} {
+      allow read: if isAuthenticated() && (isUserEmail(resource.data.userId) || resource.data.userId == request.auth.uid || isAdmin());
+      allow write: if isAdmin();
     }
   }
 }

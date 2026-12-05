@@ -937,6 +937,7 @@ class SettingsActivity : BaseActivity() {
             remove(KEY_USER_TOTAL_TRADES)
             remove(KEY_USER_RATING)
             remove(KEY_USER_TOTAL_SKILLS)
+            remove(Home.KEY_STATS_OWNER_EMAIL)
             remove(KEY_USER_PFP_URL)
             apply()
         }

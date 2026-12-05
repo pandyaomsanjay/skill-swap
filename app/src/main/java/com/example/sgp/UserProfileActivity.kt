@@ -639,21 +639,12 @@ class UserProfileActivity : BaseActivity() {
     // ---------- Open Skill Video ----------
 
     private fun openSkillVideo(skill: Skill) {
-        if (skill.skillType == "single" && !skill.videoUrl.isNullOrEmpty()) {
-            val intent = Intent(this, VideoPlayerActivity::class.java)
-            intent.putExtra("videoUrl", skill.videoUrl)
-            intent.putExtra("skillId", skill.id)
-            intent.putExtra("skillTitle", skill.title)
-            intent.putExtra("skillCategory", skill.category)
-            intent.putExtra("skillUserId", skill.userId)
-            intent.putExtra("skillUserName", skill.userName)
-            intent.putExtra("skillCredits", skill.credits)
-            intent.putExtra("skillDescription", skill.description)
-            startActivity(intent)
-        } else if (skill.skillType == "playlist") {
+        if (skill.skillType == "playlist") {
             val intent = Intent(this, PlaylistActivity::class.java)
             intent.putExtra("skillId", skill.id)
             startActivity(intent)
+        } else {
+            SkillDetailActivity.start(this, skill.id)
         }
     }
 

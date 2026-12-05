@@ -408,16 +408,15 @@ open class PlaylistActivity : BaseActivity() {
                 loadOwnedVideoIds {
                     if (ownedVideoIds.isNotEmpty()) {
                         loadProgressForLearner()
-                    } else {
-                        db.collection("users").document(resolvedUid).get()
-                            .addOnSuccessListener { doc ->
-                                currentUserCredits = doc.getLong("credits")?.toInt() ?: 0
-                                updateAccessButton()
-                            }
-                            .addOnFailureListener {
-                                updateAccessButton()
-                            }
                     }
+                    db.collection("users").document(resolvedUid).get()
+                        .addOnSuccessListener { doc ->
+                            currentUserCredits = doc.getLong("credits")?.toInt() ?: 0
+                            updateAccessButton()
+                        }
+                        .addOnFailureListener {
+                            updateAccessButton()
+                        }
                 }
             }
         }
@@ -551,16 +550,13 @@ open class PlaylistActivity : BaseActivity() {
                         runOnUiThread {
                             purchaseInProgress = false
                             hasAccess = true
-                            currentUserCredits -= price
+                            currentUserCredits = (currentUserCredits - price).coerceAtLeast(0)
 
-                            PointsLedger.recordSpent(
-                                userId = currentUserEmail ?: FirebaseAuth.getInstance().currentUser?.email ?: "",
-                                points = price,
-                                title = "Bought playlist: ${playlist.title}",
-                                refId = playlist.id
-                            )
-
-                            Toast.makeText(this, "Playlist unlocked!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                this,
+                                "Playlist unlocked! $price credits transferred to ${playlist.userName}.",
+                                Toast.LENGTH_LONG
+                            ).show()
                             btnAccessPlaylist.text = "Access Granted"
                             btnAccessPlaylist.isEnabled = false
                             btnAccessPlaylist.backgroundTintList = ContextCompat.getColorStateList(this, R.color.success)
@@ -720,19 +716,17 @@ open class PlaylistActivity : BaseActivity() {
                     purchaseInProgress = false
                     btnAccessPlaylist.isEnabled = true
                     ownedVideoIds.add(video.id)
-                    currentUserCredits -= price
-
-                    PointsLedger.recordSpent(
-                        userId = userEmail,
-                        points = price,
-                        title = "Bought video: ${video.title}",
-                        refId = "${skillId}__${video.id}"
-                    )
+                    currentUserCredits = (currentUserCredits - price).coerceAtLeast(0)
+                    updateAccessButton()
 
                     bindVideosList()
                     loadProgressForLearner()
 
-                    Toast.makeText(this, "Video unlocked!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        this,
+                        "Video unlocked! $price credits transferred to ${playlist.userName}.",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             },
             onFailure = { e ->
@@ -822,8 +816,8 @@ open class PlaylistActivity : BaseActivity() {
             openPlayer(url)
             return
         }
-        // Owner sees their own demo free
-        if (isOwner) {
+        // Owner, admin, or full playlist holder sees demo free
+        if (isOwner || isAdmin || hasAccess) {
             openPlayer(url)
             return
         }
@@ -848,11 +842,12 @@ open class PlaylistActivity : BaseActivity() {
     private fun openPlayer(url: String) {
         val intent = Intent(this, VideoPlayerActivity::class.java)
         intent.putExtra("videoUrl", url)
+        intent.putExtra("skillId", playlist.id)
         intent.putExtra("skillTitle", "Preview: ${playlist.title}")
         intent.putExtra("skillCategory", playlist.category)
         intent.putExtra("skillUserId", playlist.userId)
         intent.putExtra("skillUserName", playlist.userName)
-        intent.putExtra("skillCredits", 0)
+        intent.putExtra("skillCredits", playlist.demoVideoCredits)
         intent.putExtra("skillDescription", "Demo video for playlist")
         intent.putExtra("playlistId", playlist.id)
         intent.putExtra("videoId", "demo")
@@ -952,14 +947,13 @@ open class PlaylistActivity : BaseActivity() {
                 runOnUiThread {
                     purchaseInProgress = false
                     btnAccessPlaylist.isEnabled = true
-                    currentUserCredits -= price
-                    PointsLedger.recordSpent(
-                        userId = userEmail,
-                        points = price,
-                        title = "Bought demo: ${playlist.title}",
-                        refId = "${playlist.id}__demo"
-                    )
-                    Toast.makeText(this, "Demo unlocked!", Toast.LENGTH_SHORT).show()
+                    currentUserCredits = (currentUserCredits - price).coerceAtLeast(0)
+                    updateAccessButton()
+                    Toast.makeText(
+                        this,
+                        "Demo unlocked! $price credits transferred to ${playlist.userName}.",
+                        Toast.LENGTH_LONG
+                    ).show()
                     // Now play the demo — the ownership check will pass
                     playDemoVideo()
                 }

@@ -237,6 +237,11 @@
             android:windowSoftInputMode="adjustResize"
             android:configChanges="uiMode" />
         <activity
+            android:name=".SkillDetailActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="uiMode" />
+        <activity
             android:name=".AddResourceActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize"

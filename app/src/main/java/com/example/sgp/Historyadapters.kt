@@ -179,10 +179,12 @@ class PointsHistoryAdapter(
         h.badge.setTextColor(color)
         h.badge.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(ColorUtils.setAlphaComponent(color, 38)) }
 
-        h.title.text = t.title.ifBlank { if (earned) "Points earned" else "Points spent" }
+        h.title.text = t.displayTitle
         h.title.setTextColor(p.textPrimary)
 
-        h.date.text = if (t.timestamp > 0) fmt.format(Date(t.timestamp)) else ""
+        val dateStr = if (t.timestamp > 0) fmt.format(Date(t.timestamp)) else ""
+        val meta = t.displaySubtitleMeta
+        h.date.text = listOf(meta, dateStr).filter { it.isNotBlank() }.joinToString(" · ")
         h.date.setTextColor(p.textSecondary)
 
         h.amount.text = if (earned) "+${t.amount}" else "${t.amount}"
